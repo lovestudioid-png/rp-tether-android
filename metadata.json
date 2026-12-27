@@ -1,0 +1,6 @@
+{
+  "name": "RP Tether",
+  "description": "Live view preview and USB-C PTP camera controller for Canon EOS RP with exposure dials, focus peaking, histogram, SD gallery, and intervalometer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
