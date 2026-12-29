@@ -76,6 +76,7 @@ data class MonitorPreferences(
     val hdmiCameraId: String = "",
     val hdmiCodec: AndroidExternalCodec = AndroidExternalCodec.HEVC_MASTER,
     val hdmiRecordAudio: Boolean = true,
+    val hdmiTargetFps: Int = 30,
     val usbControlOnlyMode: Boolean = false,
     val syncCameraSdRec: Boolean = false,
 )
@@ -119,6 +120,7 @@ class MonitorPreferencesRepository(private val context: Context) {
         val HDMI_CAMERA_ID = stringPreferencesKey("hdmi_camera_id")
         val HDMI_CODEC = intPreferencesKey("hdmi_codec")
         val HDMI_RECORD_AUDIO = booleanPreferencesKey("hdmi_record_audio")
+        val HDMI_TARGET_FPS = intPreferencesKey("hdmi_target_fps")
         val USB_CONTROL_ONLY = booleanPreferencesKey("usb_control_only_mode")
         val SYNC_CAMERA_SD_REC = booleanPreferencesKey("sync_camera_sd_rec")
     }
@@ -183,6 +185,7 @@ class MonitorPreferencesRepository(private val context: Context) {
             hdmiCameraId = prefs[Keys.HDMI_CAMERA_ID] ?: "",
             hdmiCodec = AndroidExternalCodec.entries[codecIndex],
             hdmiRecordAudio = prefs[Keys.HDMI_RECORD_AUDIO] ?: true,
+            hdmiTargetFps = (prefs[Keys.HDMI_TARGET_FPS] ?: 30).coerceIn(24, 60),
             usbControlOnlyMode = prefs[Keys.USB_CONTROL_ONLY] ?: false,
             syncCameraSdRec = prefs[Keys.SYNC_CAMERA_SD_REC] ?: false,
         )
@@ -388,6 +391,10 @@ class MonitorPreferencesRepository(private val context: Context) {
 
     suspend fun setHdmiRecordAudio(enabled: Boolean) {
         context.monitorDataStore.edit { it[Keys.HDMI_RECORD_AUDIO] = enabled }
+    }
+
+    suspend fun setHdmiTargetFps(fps: Int) {
+        context.monitorDataStore.edit { it[Keys.HDMI_TARGET_FPS] = fps.coerceIn(24, 60) }
     }
 
     suspend fun setUsbControlOnlyMode(enabled: Boolean) {

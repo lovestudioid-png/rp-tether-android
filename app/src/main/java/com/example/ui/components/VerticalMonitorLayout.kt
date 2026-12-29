@@ -342,6 +342,7 @@ internal fun VerticalMonitorLayout(
     onToggleVerticalMode: () -> Unit,
     onCycleVerticalRotation: () -> Unit,
     onToggleBrightnessBoost: () -> Unit,
+    onQuickToggleVideoSource: () -> Unit,
     renderDisconnectedStage: @Composable () -> Unit,
     renderSettingsLockPill: @Composable () -> Unit,
 ) {
@@ -388,6 +389,7 @@ internal fun VerticalMonitorLayout(
                 onCycleVerticalRotation = onCycleVerticalRotation,
                 onToggleVerticalMode = onToggleVerticalMode,
                 onToggleBrightnessBoost = onToggleBrightnessBoost,
+                onQuickToggleVideoSource = onQuickToggleVideoSource,
                 onToggleCleanHud = onToggleCleanHud,
                 renderSettingsLockPill = renderSettingsLockPill,
             )
@@ -1152,6 +1154,7 @@ private fun VerticalTopBar(
     onCycleVerticalRotation: () -> Unit,
     onToggleVerticalMode: () -> Unit,
     onToggleBrightnessBoost: () -> Unit,
+    onQuickToggleVideoSource: () -> Unit,
     onToggleCleanHud: () -> Unit,
     renderSettingsLockPill: @Composable () -> Unit,
 ) {
@@ -1195,10 +1198,38 @@ private fun VerticalTopBar(
             }
             if (uiState.isRecordingHdmi) {
                 StatusPill(label = "HDMI ${CinemaScopes.formatTimecode(uiState.hdmiElapsedSec)}", dotColor = TallyCrimson)
-            } else if (preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE) {
+            } else if (uiState.isStartingHdmiRec) {
+                StatusPill(label = "HDMI...", dotColor = ExposureAmber)
+            } else {
+                val hasExt = uiState.availableExternalCameras.any { it.isExternal }
+                val isHdmi = preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE
                 StatusPill(
-                    label = if (uiState.hdmiPreviewActive) "HDMI ${uiState.hdmiFps.toInt()}p" else "HDMI STBY",
-                    dotColor = if (uiState.hdmiPreviewActive) FocusGreen else ExposureAmber,
+                    label = when {
+                        isHdmi && uiState.hdmiPreviewActive -> "HDMI ${uiState.hdmiFps.toInt()}p"
+                        isHdmi && hasExt -> "HDMI TAP"
+                        isHdmi -> "NO HDMI"
+                        hasExt -> "HDMI RDY"
+                        else -> "SRC USB"
+                    },
+                    dotColor = when {
+                        isHdmi && uiState.hdmiPreviewActive -> FocusGreen
+                        hasExt -> ExposureAmber
+                        isHdmi -> TallyCrimson
+                        else -> OpticalCyan
+                    },
+                    modifier = Modifier.testTag("pill_quick_source"),
+                    onClick = onQuickToggleVideoSource,
+                )
+            }
+            if (preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE && uiState.storageStatus.freeBytes > 0L) {
+                val st = uiState.storageStatus
+                StatusPill(
+                    label = "${st.estimatedMinutesLeft}m",
+                    dotColor = when (st.health) {
+                        com.example.cinema.StorageHealth.OK -> FocusGreen
+                        com.example.cinema.StorageHealth.WARN -> ExposureAmber
+                        com.example.cinema.StorageHealth.CRITICAL -> TallyCrimson
+                    },
                     onClick = onOpenLink,
                 )
             }

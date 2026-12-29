@@ -341,6 +341,7 @@ private fun RpTetherAppShell(
                     onToggleVerticalMode = viewModel::toggleVerticalMode,
                     onCycleVerticalRotation = viewModel::cycleVerticalPreviewRotation,
                     onToggleBrightnessBoost = viewModel::toggleHighBrightnessBoost,
+                    onQuickToggleVideoSource = viewModel::quickToggleVideoSource,
                 )
                 AppDestination.GALLERY -> GalleryScreen(
                     uiState = uiState,
@@ -381,6 +382,7 @@ private fun RpTetherAppShell(
                     onScanExternalCameras = viewModel::scanExternalCameras,
                     onSelectHdmiCamera = viewModel::selectHdmiCamera,
                     onSetHdmiCodec = viewModel::setHdmiCodec,
+                    onSetHdmiTargetFps = viewModel::setHdmiTargetFps,
                     onSetHdmiRecordAudio = viewModel::setHdmiRecordAudio,
                     onToggleHdmiPreview = viewModel::toggleHdmiPreview,
                     onSetUsbControlOnlyMode = viewModel::setUsbControlOnlyMode,

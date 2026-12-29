@@ -241,19 +241,71 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            var lastErrorTick = 0
+            var wasHdmiRecording = false
             hdmiCapture.status.collect { st ->
+                val startedRec = !wasHdmiRecording && st.isRecording
+                val stoppedRec = wasHdmiRecording && !st.isRecording
+                wasHdmiRecording = st.isRecording
+                if (startedRec) {
+                    startHdmiTimer()
+                    val wantGyro = preferences.value.gyroLogEnabled && gyroLogger.hasGyroSensor
+                    if (wantGyro && !gyroLogger.isLogging) startGyroLoggingInternal("HDMI")
+                    val audioTag = when {
+                        st.hasUsbAudioInput && preferences.value.hdmiRecordAudio -> "USB Audio"
+                        preferences.value.hdmiRecordAudio -> "Phone Mic"
+                        else -> "Video only"
+                    }
+                    showBanner("Recording HDMI ${st.negotiatedBitrateMbps}M/${st.targetFps}p ($audioTag)")
+                } else if (stoppedRec) {
+                    hdmiTimerJob?.cancel()
+                    hdmiTimerJob = null
+                }
+                if (st.errorTick > lastErrorTick && st.lastError != null) {
+                    lastErrorTick = st.errorTick
+                    showBanner(st.lastError)
+                }
                 _uiState.update { ui ->
                     ui.copy(
                         hdmiPreviewActive = st.isPreviewing,
                         isRecordingHdmi = st.isRecording,
+                        isStartingHdmiRec = st.isStartingRecording,
                         hdmiFps = st.previewFps,
                         hdmiWidth = st.width,
                         hdmiHeight = st.height,
+                        hdmiNegotiatedBitrateMbps = st.negotiatedBitrateMbps,
+                        hasUsbAudioInput = st.hasUsbAudioInput,
+                        usbAudioLabel = st.usbAudioLabel,
                     )
                 }
             }
         }
-        _uiState.update { it.copy(gyroSensorAvailable = gyroLogger.hasGyroSensor) }
+        hdmiCapture.registerHotplugCallback { cams ->
+            val prevExt = _uiState.value.availableExternalCameras.count { it.isExternal }
+            val newExt = cams.count { it.isExternal }
+            val storage = hdmiCapture.queryStorageStatus(
+                codec = preferences.value.hdmiCodec,
+                hasAudio = preferences.value.hdmiRecordAudio,
+            )
+            _uiState.update { it.copy(availableExternalCameras = cams, storageStatus = storage) }
+            if (newExt > prevExt) {
+                showBanner("HDMI/UVC capture card connected — tap HDMI RDY on Monitor")
+            } else if (newExt < prevExt) {
+                showBanner("HDMI/UVC capture card disconnected")
+            }
+        }
+        val initCams = hdmiCapture.discoverExternalCameras()
+        val initStorage = hdmiCapture.queryStorageStatus(
+            codec = preferences.value.hdmiCodec,
+            hasAudio = preferences.value.hdmiRecordAudio,
+        )
+        _uiState.update {
+            it.copy(
+                availableExternalCameras = initCams,
+                storageStatus = initStorage,
+                gyroSensorAvailable = gyroLogger.hasGyroSensor,
+            )
+        }
         reloadAvailableLuts()
         appendLog(
             "USB Host initialized (${CanonCameraProfiles.ALL_PROFILES.size} Canon EOS profiles + live PTP detection) • " +
@@ -1595,7 +1647,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val wantProxy = prefs.proxyEnabled
         val wantUiProxy = wantProxy && prefs.proxyIncludeUi
         val uiRecActive = state.isRecordingUiProxy || UiScreenRecordService.state.value.isRecording
-        val hdmiActive = state.isRecordingHdmi || hdmiCapture.isRecording
+        val hdmiActive = state.isRecordingHdmi || state.isStartingHdmiRec || hdmiCapture.isRecording
         val anyRecording = state.isRecordingVideo || state.isRecordingProxy || proxyRecorder.isRecording || uiRecActive || hdmiActive || gyroLogger.isLogging
         if (anyRecording) {
             viewModelScope.launch {
@@ -1603,16 +1655,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     hdmiTimerJob?.cancel()
                     hdmiTimerJob = null
                     val saved = hdmiCapture.stopRecording()
+                    val storage = hdmiCapture.queryStorageStatus(prefs.hdmiCodec, prefs.hdmiRecordAudio)
                     _uiState.update {
                         it.copy(
                             isRecordingHdmi = false,
+                            isStartingHdmiRec = false,
                             hdmiElapsedSec = 0,
+                            storageStatus = storage,
                             lastHdmiRecording = saved ?: it.lastHdmiRecording,
                         )
                     }
                     if (saved != null) {
                         loadLocalMedia()
-                        showBanner("Saved HDMI master: ${saved.filename} (${saved.codec.shortLabel}, ${saved.durationSec}s)")
+                        showBanner("Saved HDMI: ${saved.filename} (${saved.bitrateMbps}M/${saved.fps}p, ${saved.durationSec}s)")
                     }
                 }
                 if (state.isRecordingVideo) {
@@ -1639,18 +1694,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val wantHdmi = prefs.videoSourceMode == VideoSourceMode.HDMI_CAPTURE
         if (wantHdmi) {
             if (!hdmiCapture.isPreviewing) {
-                showBanner("Start HDMI capture preview in USB Link first")
+                showBanner("Tap HDMI source pill to start HDMI preview first")
                 return
             }
             val started = hdmiCapture.startRecording(
                 codec = prefs.hdmiCodec,
                 recordAudio = prefs.hdmiRecordAudio,
+                targetFps = prefs.hdmiTargetFps,
             )
             if (started) {
-                _uiState.update { it.copy(isRecordingHdmi = true, hdmiElapsedSec = 0) }
-                startHdmiTimer()
-                val wantGyro = prefs.gyroLogEnabled && gyroLogger.hasGyroSensor
-                if (wantGyro) startGyroLoggingInternal("HDMI")
+                _uiState.update { it.copy(hdmiElapsedSec = 0) }
                 if (prefs.syncCameraSdRec && state.isConnected) {
                     val caps = EosRpCapabilities.forParamsAndCaps(state.params, state.runtimeCapabilities)
                     if (caps.canRecordCameraMovie) {
@@ -1660,19 +1713,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 lastCameraRecordState = 4
                                 _uiState.update { it.copy(isRecordingVideo = true, recordingElapsedSec = 0) }
                                 startRecordingTimer()
-                                showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) + Camera SD")
                             } else {
-                                showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) — SD REC rejected")
+                                showBanner("Camera SD REC rejected — continuing HDMI capture")
                             }
                         }
                     } else {
-                        showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) — switch camera to Movie for SD sync")
+                        showBanner("Switch camera to Movie for SD sync — continuing HDMI capture")
                     }
-                } else {
-                    showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) to Movies/RP Tether")
                 }
-            } else {
-                showBanner("Could not start HDMI external recording")
             }
             return
         }
@@ -2056,15 +2104,79 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---- v2 HDMI / UVC Capture Card Controls ----
 
+    private fun refreshStorageStatus(
+        codec: AndroidExternalCodec = preferences.value.hdmiCodec,
+        hasAudio: Boolean = preferences.value.hdmiRecordAudio,
+    ) {
+        val storage = hdmiCapture.queryStorageStatus(codec, hasAudio)
+        _uiState.update { it.copy(storageStatus = storage) }
+    }
+
     fun scanExternalCameras() {
         val cams = hdmiCapture.discoverExternalCameras()
+        refreshStorageStatus()
         _uiState.update { it.copy(availableExternalCameras = cams) }
         val extCount = cams.count { it.isExternal }
         appendLog("Scanned Camera2 bus: ${cams.size} camera(s), $extCount external UVC/HDMI")
         showBanner(
-            if (extCount > 0) "Found $extCount external HDMI/UVC capture device(s)"
-            else "No external UVC capture card detected (${cams.size} built-in)"
+            if (extCount > 0) "Found $extCount external HDMI/UVC capture card(s)"
+            else "No external HDMI/UVC card detected"
         )
+    }
+
+    /**
+     * One-tap source toggle from the Monitor HUD pill:
+     * - In USB EVF mode: switches to HDMI and immediately starts preview if an external card is present.
+     * - In HDMI mode without preview: tries to start preview on the external card (or informs user).
+     * - In HDMI mode with active preview (not recording): stops HDMI and returns to USB EVF.
+     */
+    fun quickToggleVideoSource() {
+        if (hdmiCapture.isRecording || _uiState.value.isStartingHdmiRec) {
+            showBanner("Stop HDMI recording before switching video source")
+            return
+        }
+        val currentMode = preferences.value.videoSourceMode
+        if (currentMode == VideoSourceMode.USB_EVF) {
+            val cams = hdmiCapture.discoverExternalCameras()
+            _uiState.update { it.copy(availableExternalCameras = cams) }
+            val ext = cams.firstOrNull { it.isExternal }
+            if (ext == null) {
+                showBanner("No HDMI/UVC capture card detected — plug in card or check USB Link")
+                return
+            }
+            viewModelScope.launch { prefsRepo.setVideoSourceMode(VideoSourceMode.HDMI_CAPTURE) }
+            if (_uiState.value.liveViewActive) setLiveView(false)
+            if (!hdmiCapture.hasCameraPermission()) {
+                pendingHdmiStart = true
+                _uiState.update { it.copy(hdmiPermissionPromptTick = it.hdmiPermissionPromptTick + 1) }
+                showBanner("Grant Camera permission to open ${ext.label}")
+                return
+            }
+            startHdmiPreviewInternal(ext.id, allowBuiltInExplicit = false)
+        } else if (!hdmiCapture.isPreviewing) {
+            val cams = hdmiCapture.discoverExternalCameras()
+            _uiState.update { it.copy(availableExternalCameras = cams) }
+            val ext = cams.firstOrNull { it.isExternal }
+            if (ext == null) {
+                showBanner("No HDMI/UVC capture card detected — switching back to USB EVF")
+                viewModelScope.launch { prefsRepo.setVideoSourceMode(VideoSourceMode.USB_EVF) }
+                if (_uiState.value.isConnected && !preferences.value.usbControlOnlyMode) setLiveView(true)
+                return
+            }
+            if (!hdmiCapture.hasCameraPermission()) {
+                pendingHdmiStart = true
+                _uiState.update { it.copy(hdmiPermissionPromptTick = it.hdmiPermissionPromptTick + 1) }
+                return
+            }
+            startHdmiPreviewInternal(ext.id, allowBuiltInExplicit = false)
+        } else {
+            stopHdmiPreviewInternal()
+            viewModelScope.launch { prefsRepo.setVideoSourceMode(VideoSourceMode.USB_EVF) }
+            if (_uiState.value.isConnected && !preferences.value.usbControlOnlyMode) {
+                setLiveView(true)
+            }
+            showBanner("Switched back to USB-C Live View")
+        }
     }
 
     fun setVideoSourceMode(mode: VideoSourceMode) = viewModelScope.launch {
@@ -2089,17 +2201,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun selectHdmiCamera(cameraId: String) = viewModelScope.launch {
         prefsRepo.setHdmiCameraId(cameraId)
         if (hdmiCapture.isPreviewing && !hdmiCapture.isRecording) {
-            startHdmiPreviewInternal(cameraId)
+            startHdmiPreviewInternal(cameraId, allowBuiltInExplicit = true)
         }
     }
 
     fun setHdmiCodec(codec: AndroidExternalCodec) = viewModelScope.launch {
         prefsRepo.setHdmiCodec(codec)
-        showBanner("HDMI codec: ${codec.shortLabel}")
+        refreshStorageStatus(codec = codec)
+        val mbps = hdmiCapture.resolveBitrateBps(codec) / 1_000_000
+        showBanner("HDMI codec: ${codec.shortLabel} (phone max ${mbps}M)")
+    }
+
+    fun setHdmiTargetFps(fps: Int) = viewModelScope.launch {
+        val safe = fps.coerceIn(24, 60)
+        prefsRepo.setHdmiTargetFps(safe)
+        showBanner("HDMI target FPS: ${safe}p")
+        if (hdmiCapture.isPreviewing && !hdmiCapture.isRecording && preferences.value.hdmiCameraId.isNotBlank()) {
+            startHdmiPreviewInternal(preferences.value.hdmiCameraId, allowBuiltInExplicit = true)
+        }
     }
 
     fun setHdmiRecordAudio(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setHdmiRecordAudio(enabled)
+        refreshStorageStatus(hasAudio = enabled)
     }
 
     fun setUsbControlOnlyMode(enabled: Boolean) = viewModelScope.launch {
@@ -2132,27 +2256,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showBanner("Grant Camera permission to open HDMI/UVC capture card")
             return
         }
-        startHdmiPreviewInternal(preferences.value.hdmiCameraId)
+        val preferred = preferences.value.hdmiCameraId
+        // Only allow built-in camera when explicitly selected by the user in LinkScreen
+        startHdmiPreviewInternal(preferred, allowBuiltInExplicit = preferred.isNotBlank())
     }
 
     fun onHdmiPermissionsResult(cameraGranted: Boolean) {
         val shouldStart = pendingHdmiStart
         pendingHdmiStart = false
         if (cameraGranted && shouldStart) {
-            startHdmiPreviewInternal(preferences.value.hdmiCameraId)
+            val preferred = preferences.value.hdmiCameraId
+            startHdmiPreviewInternal(preferred, allowBuiltInExplicit = preferred.isNotBlank())
         } else if (!cameraGranted) {
             showBanner("Camera permission denied — cannot open HDMI/UVC device")
         }
     }
 
-    private fun startHdmiPreviewInternal(preferredId: String) {
+    private fun startHdmiPreviewInternal(preferredId: String, allowBuiltInExplicit: Boolean) {
         val cams = hdmiCapture.discoverExternalCameras()
+        refreshStorageStatus()
         _uiState.update { it.copy(availableExternalCameras = cams) }
-        val target = cams.firstOrNull { it.id == preferredId }
+        val target = cams.firstOrNull { it.id == preferredId && (it.isExternal || allowBuiltInExplicit) }
             ?: cams.firstOrNull { it.isExternal }
-            ?: cams.firstOrNull()
         if (target == null) {
-            showBanner("No Camera2 / HDMI UVC device found")
+            showBanner("No external HDMI/UVC capture card detected — plug in your card or tap a built-in camera to test")
             return
         }
         if (_uiState.value.liveViewActive) {
@@ -2160,7 +2287,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         val ok = hdmiCapture.startPreview(
             cameraId = target.id,
-            recordAudio = preferences.value.hdmiRecordAudio,
+            targetFps = preferences.value.hdmiTargetFps,
         ) { frame, fps ->
             hdmiFrameJob?.cancel()
             hdmiFrameJob = viewModelScope.launch {
@@ -2186,7 +2313,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 prefsRepo.setHdmiCameraId(target.id)
                 prefsRepo.setVideoSourceMode(VideoSourceMode.HDMI_CAPTURE)
             }
-            showBanner("Opening ${target.label}")
+            showBanner("Opening ${target.label} (${preferences.value.hdmiTargetFps}p)")
         }
     }
 
@@ -2200,6 +2327,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 hdmiPreviewActive = false,
                 isRecordingHdmi = false,
+                isStartingHdmiRec = false,
                 hdmiElapsedSec = 0,
                 hdmiFps = 0f,
             )

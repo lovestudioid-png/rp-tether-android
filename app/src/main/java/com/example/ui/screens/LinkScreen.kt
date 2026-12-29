@@ -90,6 +90,7 @@ fun LinkScreen(
     onScanExternalCameras: () -> Unit,
     onSelectHdmiCamera: (String) -> Unit,
     onSetHdmiCodec: (AndroidExternalCodec) -> Unit,
+    onSetHdmiTargetFps: (Int) -> Unit,
     onSetHdmiRecordAudio: (Boolean) -> Unit,
     onToggleHdmiPreview: () -> Unit,
     onSetUsbControlOnlyMode: (Boolean) -> Unit,
@@ -445,6 +446,74 @@ fun LinkScreen(
                         }
                     }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Target FPS", style = MaterialTheme.typography.bodySmall, color = EtchedSilver, modifier = Modifier.weight(1f))
+                        com.example.cinema.HdmiCaptureHelpers.SUPPORTED_FPS_OPTIONS.forEach { fps ->
+                            val selected = preferences.hdmiTargetFps == fps
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onSetHdmiTargetFps(fps) }
+                                    .testTag("btn_hdmi_fps_$fps"),
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) OpticalCyan.copy(alpha = 0.2f) else MatteObsidian,
+                                border = BorderStroke(1.dp, if (selected) OpticalCyan else HairlineBorder),
+                            ) {
+                                Text(
+                                    text = "${fps}p",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 11.sp,
+                                    color = if (selected) OpticalCyan else OpticalWhite,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    val st = uiState.storageStatus
+                    if (st.freeBytes > 0L) {
+                        val stColor = when (st.health) {
+                            com.example.cinema.StorageHealth.OK -> FocusGreen
+                            com.example.cinema.StorageHealth.WARN -> ExposureAmber
+                            com.example.cinema.StorageHealth.CRITICAL -> TallyCrimson
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Free Storage: ${String.format("%.1f GB", st.freeGb)} • ~${st.estimatedMinutesLeft}m left",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 11.sp,
+                                color = stColor,
+                            )
+                            if (uiState.hdmiNegotiatedBitrateMbps > 0) {
+                                Text(
+                                    text = "Actual ${uiState.hdmiNegotiatedBitrateMbps}M",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.sp,
+                                    color = EtchedSilver,
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = if (uiState.hasUsbAudioInput) {
+                            "USB Audio Input ready: ${uiState.usbAudioLabel}"
+                        } else {
+                            "No USB audio device detected — audio will fall back to phone mic"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (uiState.hasUsbAudioInput) FocusGreen else ExposureAmber,
+                    )
+
                     PreferenceSwitchRow(
                         title = "USB-C Control-Only Mode",
                         subtitle = "Pauses USB Live View polling so USB-C stays dedicated to camera control while HDMI carries video",
@@ -461,7 +530,7 @@ fun LinkScreen(
                     )
                     PreferenceSwitchRow(
                         title = "Record HDMI / Audio Track",
-                        subtitle = "Records 48kHz AAC audio into the external MP4 when microphone permission is granted",
+                        subtitle = "Prefers USB capture card audio when detected; otherwise falls back to phone mic (48kHz AAC)",
                         checked = preferences.hdmiRecordAudio,
                         testTag = "switch_hdmi_record_audio",
                         onCheckedChange = onSetHdmiRecordAudio,
@@ -478,8 +547,12 @@ fun LinkScreen(
                             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text("Last HDMI: ${lastHdmi.filename}", style = MaterialTheme.typography.labelMedium, color = FocusGreen)
                                 Text(
-                                    text = "${lastHdmi.width}x${lastHdmi.height} • ${lastHdmi.codec.shortLabel} • ${lastHdmi.durationSec}s" +
-                                        if (lastHdmi.hasAudio) " • AAC" else " • Video",
+                                    text = "${lastHdmi.width}x${lastHdmi.height} • ${lastHdmi.bitrateMbps}M/${lastHdmi.fps}p • ${lastHdmi.durationSec}s" +
+                                        when {
+                                            lastHdmi.usedUsbAudio -> " • USB Audio"
+                                            lastHdmi.hasAudio -> " • Phone Mic"
+                                            else -> " • Video"
+                                        },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = EtchedSilver,
                                 )

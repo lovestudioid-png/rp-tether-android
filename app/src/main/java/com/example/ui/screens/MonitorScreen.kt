@@ -236,6 +236,7 @@ fun MonitorScreen(
     onToggleVerticalMode: () -> Unit,
     onCycleVerticalRotation: () -> Unit,
     onToggleBrightnessBoost: () -> Unit,
+    onQuickToggleVideoSource: () -> Unit,
 ) {
     val cubePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -366,6 +367,7 @@ fun MonitorScreen(
             onToggleVerticalMode = onToggleVerticalMode,
             onCycleVerticalRotation = onCycleVerticalRotation,
             onToggleBrightnessBoost = onToggleBrightnessBoost,
+            onQuickToggleVideoSource = onQuickToggleVideoSource,
             renderDisconnectedStage = {
                 FixedDisconnectedStage(
                     status = uiState.connectionStatus,
@@ -688,6 +690,7 @@ fun MonitorScreen(
                             onToggleSettingsLock = onToggleSettingsLock,
                             onToggleVerticalMode = onToggleVerticalMode,
                             onToggleBrightnessBoost = onToggleBrightnessBoost,
+                            onQuickToggleVideoSource = onQuickToggleVideoSource,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .fillMaxWidth()
@@ -1293,6 +1296,7 @@ private fun FloatingTopHud(
     onToggleSettingsLock: () -> Unit,
     onToggleVerticalMode: () -> Unit,
     onToggleBrightnessBoost: () -> Unit,
+    onQuickToggleVideoSource: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val (statusLabel, dotColor) = when (val s = uiState.connectionStatus) {
@@ -1308,7 +1312,14 @@ private fun FloatingTopHud(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 6.dp)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             StatusPill(
                 label = statusLabel,
                 dotColor = dotColor,
@@ -1340,10 +1351,41 @@ private fun FloatingTopHud(
                     label = "HDMI REC ${CinemaScopes.formatTimecode(uiState.hdmiElapsedSec)}",
                     dotColor = TallyCrimson,
                 )
-            } else if (preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE) {
+            } else if (uiState.isStartingHdmiRec) {
                 StatusPill(
-                    label = if (uiState.hdmiPreviewActive) "HDMI ${uiState.hdmiFps.toInt()}p" else "HDMI STBY",
-                    dotColor = if (uiState.hdmiPreviewActive) FocusGreen else ExposureAmber,
+                    label = "HDMI...",
+                    dotColor = ExposureAmber,
+                )
+            } else {
+                val hasExt = uiState.availableExternalCameras.any { it.isExternal }
+                val isHdmi = preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE
+                StatusPill(
+                    label = when {
+                        isHdmi && uiState.hdmiPreviewActive -> "HDMI ${uiState.hdmiFps.toInt()}p"
+                        isHdmi && hasExt -> "HDMI TAP"
+                        isHdmi -> "NO HDMI"
+                        hasExt -> "HDMI RDY"
+                        else -> "SRC USB"
+                    },
+                    dotColor = when {
+                        isHdmi && uiState.hdmiPreviewActive -> FocusGreen
+                        hasExt -> ExposureAmber
+                        isHdmi -> TallyCrimson
+                        else -> OpticalCyan
+                    },
+                    modifier = Modifier.testTag("pill_quick_source"),
+                    onClick = onQuickToggleVideoSource,
+                )
+            }
+            if (preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE && uiState.storageStatus.freeBytes > 0L) {
+                val st = uiState.storageStatus
+                StatusPill(
+                    label = "${String.format("%.1fG", st.freeGb)} • ${st.estimatedMinutesLeft}m",
+                    dotColor = when (st.health) {
+                        com.example.cinema.StorageHealth.OK -> FocusGreen
+                        com.example.cinema.StorageHealth.WARN -> ExposureAmber
+                        com.example.cinema.StorageHealth.CRITICAL -> TallyCrimson
+                    },
                     onClick = onOpenLink,
                 )
             }
