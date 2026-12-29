@@ -351,16 +351,20 @@ object CanonEosConstants {
         EnumOption(0x02, "AdobeRGB"),
     )
 
+    // Verified libgphoto2 Canon EOS ImageFormat (0xD120) 16-bit packed codes:
+    // high byte = primary format ((size << 4) | comp, RAW flag |= 0x08), low byte = secondary (0xFF = single).
     val IMAGE_FORMAT_OPTIONS = listOf(
-        EnumOption(0x0013, "L Fine"),
-        EnumOption(0x0012, "L Norm"),
-        EnumOption(0x0113, "M Fine"),
-        EnumOption(0x0213, "S1 Fine"),
-        EnumOption(0x0513, "S2"),
-        EnumOption(0x0610, "RAW"),
-        EnumOption(0x0616, "C-RAW"),
-        EnumOption(0x06100013, "RAW+L"),
-        EnumOption(0x06160013, "C-RAW+L"),
+        EnumOption(0x03FF, "L Fine"),
+        EnumOption(0x02FF, "L Norm"),
+        EnumOption(0x13FF, "M Fine"),
+        EnumOption(0x12FF, "M Norm"),
+        EnumOption(0xD3FF, "S1 Fine"),
+        EnumOption(0xD2FF, "S1 Norm"),
+        EnumOption(0xE3FF, "S2"),
+        EnumOption(0x0CFF, "RAW"),
+        EnumOption(0x0BFF, "C-RAW"),
+        EnumOption(0x0C03, "RAW+L"),
+        EnumOption(0x0B03, "C-RAW+L"),
     )
 
     val MOVIE_PARAM_OPTIONS = listOf(

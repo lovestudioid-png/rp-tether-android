@@ -980,6 +980,38 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 p = p.copy(isMovieStandby = false)
             }
         }
+        batch.movieParam4Options?.let { opts ->
+            if (opts.isNotEmpty()) {
+                val changed = opts != p.movieParam4Options
+                p = p.copy(movieParam4Options = opts)
+                if (changed) {
+                    val desc = opts.mapIndexed { idx, e -> "[$idx] ${e.label} (${e.summaryHex()})" }.joinToString(" | ")
+                    appendLog("EOS 0xD1CD options (${opts.size}): $desc")
+                }
+                // Re-match current struct against advertised options so active chip highlights accurately
+                p.movieParam4Current?.let { cur ->
+                    val matched = opts.find { it.matchesSignature(cur) }
+                    if (matched != null) {
+                        p = p.copy(movieParamCode = matched.optionCode)
+                    }
+                }
+            }
+        }
+        batch.movieParam4Current?.let { cur ->
+            val tail = batch.movieParam4Tail
+            val matched = p.movieParam4Options.find { it.matchesSignature(cur) }
+            val nextCode = matched?.optionCode ?: cur.optionCode
+            val changed = cur != p.movieParam4Current || nextCode != p.movieParamCode
+            p = p.copy(
+                movieParam4Current = cur,
+                movieParam4Tail0 = tail?.getOrElse(0) { p.movieParam4Tail0 } ?: p.movieParam4Tail0,
+                movieParam4Tail1 = tail?.getOrElse(1) { p.movieParam4Tail1 } ?: p.movieParam4Tail1,
+                movieParamCode = nextCode,
+            )
+            if (changed) {
+                appendLog("EOS 0xD1CD current -> ${matched?.label ?: cur.label} (${cur.summaryHex()})")
+            }
+        }
         batch.rawPropDumps.forEach { (prop, hex) ->
             val prev = lastRawPropDumpByCode.put(prop, hex)
             if (prev != hex) {
@@ -1352,6 +1384,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showBanner("Settings locked — tap Lock icon to unlock")
             return
         }
+        if (_uiState.value.isRecordingVideo) {
+            showBanner("Stop recording before changing video resolution")
+            return
+        }
         val caps = EosRpCapabilities.forParamsAndCaps(_uiState.value.params, _uiState.value.runtimeCapabilities)
         val rule = caps.ruleForProperty(CanonEosConstants.DPC_EOS_MOVIE_PARAM)
         if (!rule.enabled) {
@@ -1362,59 +1398,68 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showBanner("Connect your Canon camera via USB to adjust video resolution")
             return
         }
+        val paramsSnapshot = _uiState.value.params
+        val mp4Entry = paramsSnapshot.movieParam4Options.find { it.optionCode == code }
+        if (paramsSnapshot.movieParam4Options.isNotEmpty() || lastRawPropDumpByCode.containsKey(CanonEosConstants.DPC_EOS_MOVIE_PARAM4)) {
+            if (mp4Entry == null) {
+                showBanner("Select a video format advertised by the camera")
+                return
+            }
+            viewModelScope.launch {
+                propertyWriteMutex.withLock {
+                    isPropertyBusy.set(true)
+                    try {
+                        delay(25L)
+                        val res = controller.setMovieParam4(
+                            entry = mp4Entry,
+                            tail0 = paramsSnapshot.movieParam4Tail0,
+                            tail1 = paramsSnapshot.movieParam4Tail1,
+                        )
+                        if (res.ok) {
+                            _uiState.update {
+                                it.copy(
+                                    params = it.params.copy(
+                                        movieParamCode = mp4Entry.optionCode,
+                                        movieParam4Current = mp4Entry,
+                                    )
+                                )
+                            }
+                            showBanner("Video set to ${mp4Entry.label}")
+                        } else {
+                            val mode = _uiState.value.params.shootingModeLabel
+                            if (res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                                controller.unlockOnly()
+                            }
+                            showBanner(
+                                CanonEosConstants.describeWriteError(
+                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
+                                    res.responseCode,
+                                    mode,
+                                )
+                            )
+                        }
+                        controller.drainEventQueue(maxPages = 2)
+                        controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                    } finally {
+                        isPropertyBusy.set(false)
+                    }
+                }
+            }
+            return
+        }
+
+        // Legacy DSLR path only (cameras that do NOT use 0xD1CD MovieParam4).
+        // Never fall back to scalar writes on 0xD1BB or 0xD1CD (triggers Err 70 on EOS RP).
         viewModelScope.launch {
             propertyWriteMutex.withLock {
                 isPropertyBusy.set(true)
                 try {
                     delay(25L)
-                    val availHex = _uiState.value.params.availableMovieParams
-                        .take(12)
-                        .joinToString(",") { "0x${it.toString(16).uppercase()}" }
-                    var res = controller.setPropertyDetailed(
+                    val res = controller.setPropertyDetailed(
                         CanonEosConstants.DPC_EOS_MOVIE_PARAM,
                         code,
                         allowBusyRecovery = true,
                     )
-                    if (!res.ok) {
-                        val rBb = controller.setPropertyDetailed(
-                            CanonEosConstants.DPC_EOS_MOV_SIZE,
-                            code,
-                            allowBusyRecovery = false,
-                        )
-                        if (rBb.ok) {
-                            res = rBb
-                        } else {
-                            val rCd = controller.setPropertyDetailed(
-                                CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
-                                code,
-                                allowBusyRecovery = false,
-                            )
-                            if (rCd.ok) {
-                                res = rCd
-                            } else {
-                                val rawProps = listOf(
-                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM,
-                                    CanonEosConstants.DPC_EOS_MOV_SIZE,
-                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM2,
-                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM3,
-                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
-                                ).mapNotNull { p ->
-                                    val propDump = lastRawPropDumpByCode[p]
-                                    val availDump = lastRawAvailDumpByCode[p]
-                                    if (propDump != null || availDump != null) {
-                                        "0x${p.toString(16).uppercase()}(val=${propDump ?: "-"},av=${availDump ?: "-"})"
-                                    } else {
-                                        null
-                                    }
-                                }.joinToString(" | ")
-                                appendLog(
-                                    "Video Res write failed (code=0x${code.toString(16).uppercase()}): " +
-                                        "0xD1BE=${res.label}, 0xD1BB=${rBb.label}, 0xD1CD=${rCd.label}, avail=[$availHex]" +
-                                        if (rawProps.isNotEmpty()) ", cached=[$rawProps]" else ""
-                                )
-                            }
-                        }
-                    }
                     if (res.ok) {
                         _uiState.update { it.copy(params = it.params.copy(movieParamCode = code)) }
                         appendLog("Set Video Res/FPS -> ${CanonEosConstants.formatMovieParam(code)}")
@@ -1428,7 +1473,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 CanonEosConstants.DPC_EOS_MOVIE_PARAM,
                                 res.responseCode,
                                 mode,
-                            ) + " — check Protocol Log"
+                            )
                         )
                     }
                     controller.drainEventQueue(maxPages = 2)

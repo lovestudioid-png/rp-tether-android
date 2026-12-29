@@ -272,13 +272,49 @@ class CanonCameraController(
         return res.isOk
     }
 
+    /**
+     * Writes a Canon EOS MovieParam4 (0xD1CD) entry using its exact 44-byte (0x2C)
+     * struct format copied from EC_EOS_AVAIL_LIST_CHANGED + EC_EOS_PROP_VALUE_CHANGED tail.
+     * Never sends a 12-byte scalar payload (which triggers Err 70 on EOS RP firmware).
+     */
+    suspend fun setMovieParam4(
+        entry: PtpProtocol.MovieParam4Entry,
+        tail0: Int = 0,
+        tail1: Int = 0,
+    ): PropertyWriteResult {
+        val payload = PtpProtocol.encodeMovieParam4Payload(entry, tail0, tail1)
+        val res = transport.transact(
+            opCode = CanonEosConstants.OC_EOS_SET_DEVICE_PROP_VALUE_EX,
+            dataOut = payload,
+            timeoutMs = 2500,
+        )
+        val label = CanonEosConstants.responseCodeLabel(res.responseCode)
+        val payloadHex = payload.joinToString(" ") { "%02X".format(it) }
+        if (res.isOk) {
+            consecutiveBusyCount = 0
+            onLog("Set MovieParam4 0xD1CD -> ${entry.label} OK")
+        } else {
+            onLog("Set MovieParam4 0xD1CD (${entry.label}) -> $label (0x${res.responseCode.toString(16)}), sent=[$payloadHex]")
+        }
+        return PropertyWriteResult(res.isOk, res.responseCode, label)
+    }
+
     suspend fun setPropertyDetailed(
         propertyCode: Int,
         value: Int,
         reUnlockAfter: Boolean = true,
         allowBusyRecovery: Boolean = true,
     ): PropertyWriteResult {
-        val payload = PtpProtocol.encodeEosPropertyPayload(propertyCode, value)
+        // Safety guard: EOS RP crashes with Err 70 if sent a 12-byte scalar for 0xD1CD (44-byte struct).
+        if (propertyCode == CanonEosConstants.DPC_EOS_MOVIE_PARAM4) {
+            onLog("Blocked scalar write to 0xD1CD (requires 44-byte MovieParam4 struct)")
+            return PropertyWriteResult(false, CanonEosConstants.RC_INVALID_PARAMETER, "Requires struct")
+        }
+        val payload = if (propertyCode == CanonEosConstants.DPC_EOS_IMAGE_FORMAT) {
+            PtpProtocol.encodeEosImageFormatPayload(propertyCode, value)
+        } else {
+            PtpProtocol.encodeEosPropertyPayload(propertyCode, value)
+        }
 
         // If the camera has been reporting consecutive busy errors, proactively unwind stuck locks/events first
         if (allowBusyRecovery && consecutiveBusyCount >= 2) {

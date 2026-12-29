@@ -51,6 +51,76 @@ object PtpProtocol {
         val value: Int,
     )
 
+    /**
+     * Parsed entry from Canon EOS MovieParam4 (0xD1CD) EC_EOS_AVAIL_LIST_CHANGED
+     * (36 bytes / 9 uint32 words) or EC_EOS_PROP_VALUE_CHANGED (44 bytes / 11 uint32 words).
+     * Verified against Canon EOS RP (FW 3-1.7.0) and libgphoto2 canon-eos-r.txt.
+     */
+    data class MovieParam4Entry(
+        val words: IntArray,
+    ) {
+        val resCode: Int get() = words.getOrElse(2) { -1 }
+        val fpsX100: Int get() = words.getOrElse(3) { 0 }
+        val bitrateIdx: Int get() = words.getOrElse(4) { 0 }
+        val compCode: Int get() = words.getOrElse(6) { 0 }
+        val hdrFlag: Int get() = words.getOrElse(8) { 0 }
+
+        /** Stable unique tag-prefixed key disjoint from legacy 0x0101..0x0305 enum codes. */
+        val optionCode: Int
+            get() {
+                val resPart = (resCode and 0xFF) shl 16
+                val fpsPart = ((fpsX100 / 10).coerceIn(0, 0xFFF)) shl 4
+                val compPart = (compCode and 0x07) shl 1
+                val hdrPart = hdrFlag and 0x01
+                return 0x4000_0000 or resPart or fpsPart or compPart or hdrPart
+            }
+
+        val label: String
+            get() {
+                val res = when (resCode) {
+                    0x05 -> "4K"
+                    0x00 -> "1080"
+                    0x01 -> "720"
+                    0x06 -> "4K DCI"
+                    0x07 -> "8K"
+                    else -> "M$resCode"
+                }
+                val fps = when {
+                    fpsX100 <= 0 -> ""
+                    fpsX100 in 2390..2405 -> "24p"
+                    fpsX100 in 2490..2510 -> "25p"
+                    fpsX100 in 2990..3010 -> "30p"
+                    fpsX100 in 4990..5010 -> "50p"
+                    fpsX100 in 5990..6010 -> "60p"
+                    fpsX100 in 9990..10010 -> "100p"
+                    fpsX100 in 11980..12010 -> "120p"
+                    else -> "${Math.round(fpsX100 / 100.0)}p"
+                }
+                val comp = when (compCode) {
+                    1 -> " ALL-I"
+                    4 -> " IPB-L"
+                    else -> ""
+                }
+                val hdr = if (hdrFlag == 1) " HDR" else ""
+                return "$res $fps$comp$hdr".trim()
+            }
+
+        fun matchesSignature(other: MovieParam4Entry): Boolean {
+            if (words.size < 9 || other.words.size < 9) return false
+            for (i in 1..8) {
+                if (words[i] != other.words[i]) return false
+            }
+            return true
+        }
+
+        fun summaryHex(): String = words.drop(1).joinToString(",") { it.toString() }
+
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is MovieParam4Entry && words.contentEquals(other.words))
+
+        override fun hashCode(): Int = words.contentHashCode()
+    }
+
     data class EosEventBatch(
         val propertyUpdates: List<EosPropertyUpdate>,
         val availableValues: Map<Int, List<Int>>,
@@ -58,6 +128,9 @@ object PtpProtocol {
         val afSuccess: Boolean?,
         val rawPropDumps: Map<Int, String> = emptyMap(),
         val rawAvailDumps: Map<Int, String> = emptyMap(),
+        val movieParam4Current: MovieParam4Entry? = null,
+        val movieParam4Tail: IntArray? = null,
+        val movieParam4Options: List<MovieParam4Entry>? = null,
     )
 
     data class AddedObjectEvent(
@@ -131,6 +204,101 @@ object PtpProtocol {
         buffer.putInt(propertyCode)
         buffer.putInt(value)
         return buffer.array()
+    }
+
+    /**
+     * Encodes a variable-length payload for EOS_SetDevicePropValueEx (0x9110):
+     * [uint32 totalSize = 8 + valueBytes.size][uint32 propCode][valueBytes]
+     */
+    fun encodeEosRawPropertyPayload(propertyCode: Int, valueBytes: ByteArray): ByteArray {
+        val totalSize = 8 + valueBytes.size
+        val buffer = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.putInt(totalSize)
+        buffer.putInt(propertyCode)
+        buffer.put(valueBytes)
+        return buffer.array()
+    }
+
+    /**
+     * Encodes a 44-byte (0x2C) Canon EOS MovieParam4 (0xD1CD) write payload matching
+     * the exact EC_EOS_PROP_VALUE_CHANGED structure emitted by EOS R / RP firmware:
+     * [totalSize=52][0xD1CD][0x2C][w1..w8][tail0][tail1]
+     */
+    fun encodeMovieParam4Payload(
+        entry: MovieParam4Entry,
+        tail0: Int = 0,
+        tail1: Int = 0,
+    ): ByteArray {
+        val valueBuf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        valueBuf.putInt(0x2C)
+        for (i in 1..8) {
+            valueBuf.putInt(entry.words.getOrElse(i) { 0 })
+        }
+        valueBuf.putInt(tail0)
+        valueBuf.putInt(tail1)
+        return encodeEosRawPropertyPayload(CanonEosConstants.DPC_EOS_MOVIE_PARAM4, valueBuf.array())
+    }
+
+    /**
+     * Encodes Canon EOS ImageFormat (0xD120) matching libgphoto2 ptp_pack_EOS_ImageFormat:
+     * [totalSize][0xD120][n (1 or 2)][0x10, type, size, comp] x n
+     */
+    fun encodeEosImageFormatPayload(propertyCode: Int, value: Int): ByteArray {
+        val n = if ((value and 0xFF) == 0xFF) 1 else 2
+        val valueSize = 4 + 0x10 * n
+        val valueBuf = ByteBuffer.allocate(valueSize).order(ByteOrder.LITTLE_ENDIAN)
+        fun packSize(x: Int): Int = if (x >= 0x0D) x + 1 else x
+
+        valueBuf.putInt(n)
+        valueBuf.putInt(0x10)
+        valueBuf.putInt(if ((value and 0x0800) != 0) 6 else 1)
+        valueBuf.putInt(packSize((value ushr 12) and 0x0F))
+        valueBuf.putInt((value ushr 8) and 0x07)
+        if (n == 2) {
+            valueBuf.putInt(0x10)
+            valueBuf.putInt(if ((value and 0x08) != 0) 6 else 1)
+            valueBuf.putInt(packSize((value ushr 4) and 0x0F))
+            valueBuf.putInt(value and 0x07)
+        }
+        return encodeEosRawPropertyPayload(propertyCode, valueBuf.array())
+    }
+
+    /**
+     * Unpacks a single Canon EOS ImageFormat (0xD120) struct matching libgphoto2
+     * ptp_unpack_EOS_ImageFormat. Returns Pair(packedU16, bytesConsumed) or null.
+     */
+    fun unpackEosImageFormat(data: ByteArray, startOffset: Int, maxLen: Int): Pair<Int, Int>? {
+        if (maxLen < 20 || startOffset + 20 > data.size) return null
+        val buf = ByteBuffer.wrap(data, startOffset, maxLen).order(ByteOrder.LITTLE_ENDIAN)
+        val n = buf.int
+        if (n != 1 && n != 2) return null
+        val needed = 4 + 16 * n
+        if (maxLen < needed || startOffset + needed > data.size) return null
+        val l1 = buf.int
+        if (l1 != 0x10) return null
+        val t1 = buf.int
+        var s1 = buf.int
+        var c1 = buf.int
+        var t2 = 0
+        var s2 = 0
+        var c2 = 0
+        if (n == 2) {
+            val l2 = buf.int
+            if (l2 != 0x10) return null
+            t2 = buf.int
+            s2 = buf.int
+            c2 = buf.int
+        }
+        if (s1 >= 0x0E) s1--
+        if (s2 >= 0x0E) s2--
+        if (t1 == 6) c1 = c1 or 8
+        if (t2 == 6) c2 = c2 or 8
+        if (n == 1 || (s2 == 0 && c2 == 0 && t2 == 0)) {
+            s2 = 0x0F
+            c2 = 0x0F
+        }
+        val packed = ((s1 and 0x0F) shl 12) or ((c1 and 0x0F) shl 8) or ((s2 and 0x0F) shl 4) or (c2 and 0x0F)
+        return packed to needed
     }
 
     /**
@@ -274,6 +442,9 @@ object PtpProtocol {
         val added = mutableListOf<AddedObjectEvent>()
         val rawDumps = mutableMapOf<Int, String>()
         val rawAvailDumps = mutableMapOf<Int, String>()
+        var movieParam4Current: MovieParam4Entry? = null
+        var movieParam4Tail: IntArray? = null
+        var movieParam4Options: List<MovieParam4Entry>? = null
         var afResult: Boolean? = null
 
         val debugProps = setOf(
@@ -298,16 +469,30 @@ object PtpProtocol {
                     if (recordEnd - buf.position() >= 8) {
                         val propCode = buf.int
                         val valueStart = buf.position()
-                        val value = buf.int
-                        props.add(EosPropertyUpdate(propCode, value))
                         val valueLen = recordEnd - valueStart
+                        if (propCode == CanonEosConstants.DPC_EOS_IMAGE_FORMAT && valueLen >= 20) {
+                            val decoded = unpackEosImageFormat(data, valueStart, valueLen)
+                            if (decoded != null) {
+                                props.add(EosPropertyUpdate(propCode, decoded.first))
+                            }
+                        } else if (propCode == CanonEosConstants.DPC_EOS_MOVIE_PARAM4 && valueLen >= 36) {
+                            val wordsBuf = ByteBuffer.wrap(data, valueStart, valueLen).order(ByteOrder.LITTLE_ENDIAN)
+                            val words = IntArray(9) { wordsBuf.int }
+                            val entry = MovieParam4Entry(words)
+                            movieParam4Current = entry
+                            if (valueLen >= 44) {
+                                movieParam4Tail = intArrayOf(wordsBuf.int, wordsBuf.int)
+                            }
+                            props.add(EosPropertyUpdate(propCode, entry.optionCode))
+                        } else {
+                            val value = buf.int
+                            props.add(EosPropertyUpdate(propCode, value))
+                        }
                         if (valueLen >= 4 && propCode in debugProps) {
                             val dumpLen = minOf(valueLen, 64)
                             val bytes = ByteArray(dumpLen)
-                            val savedPos = buf.position()
                             buf.position(valueStart)
                             buf.get(bytes)
-                            buf.position(savedPos)
                             val hex = bytes.joinToString(" ") { "%02X".format(it) }
                             val truncated = if (valueLen > dumpLen) " ..." else ""
                             rawDumps[propCode] = "sz=$recordSize len=$valueLen [$hex$truncated]"
@@ -333,11 +518,56 @@ object PtpProtocol {
                             rawAvailDumps[propCode] =
                                 "sz=$recordSize type=0x${dataType.toString(16)} cnt=$count len=$valueLen [$hex$truncated]"
                         }
-                        if (count == 0) {
-                            availMap[propCode] = emptyList()
-                        } else if (count in 1..256 && valueLen >= count * 4) {
-                            val list = List(count) { buf.int }
-                            availMap[propCode] = list
+                        when {
+                            propCode == CanonEosConstants.DPC_EOS_MOVIE_PARAM4 -> {
+                                if (count == 0) {
+                                    movieParam4Options = emptyList()
+                                } else if (count in 1..64 && valueLen >= count * 36) {
+                                    val entryStride = if (valueLen % count == 0 && valueLen / count >= 36) {
+                                        valueLen / count
+                                    } else {
+                                        36
+                                    }
+                                    val entries = mutableListOf<MovieParam4Entry>()
+                                    for (i in 0 until count) {
+                                        val entryOffset = valueStart + i * entryStride
+                                        if (entryOffset + 36 > recordEnd) break
+                                        val eBuf = ByteBuffer.wrap(data, entryOffset, 36).order(ByteOrder.LITTLE_ENDIAN)
+                                        entries.add(MovieParam4Entry(IntArray(9) { eBuf.int }))
+                                    }
+                                    movieParam4Options = entries
+                                }
+                            }
+                            propCode == CanonEosConstants.DPC_EOS_IMAGE_FORMAT -> {
+                                if (count == 0) {
+                                    availMap[propCode] = emptyList()
+                                } else if (count in 1..128) {
+                                    val formats = mutableListOf<Int>()
+                                    var off = valueStart
+                                    var rem = valueLen
+                                    var ok = true
+                                    repeat(count) {
+                                        val decoded = unpackEosImageFormat(data, off, rem)
+                                        if (decoded == null) {
+                                            ok = false
+                                            return@repeat
+                                        }
+                                        formats.add(decoded.first)
+                                        off += decoded.second
+                                        rem -= decoded.second
+                                    }
+                                    if (ok || formats.isNotEmpty()) {
+                                        availMap[propCode] = formats
+                                    }
+                                }
+                            }
+                            count == 0 -> {
+                                availMap[propCode] = emptyList()
+                            }
+                            count in 1..256 && valueLen >= count * 4 -> {
+                                val list = List(count) { buf.int }
+                                availMap[propCode] = list
+                            }
                         }
                     }
                 }
@@ -377,6 +607,9 @@ object PtpProtocol {
             afSuccess = afResult,
             rawPropDumps = rawDumps,
             rawAvailDumps = rawAvailDumps,
+            movieParam4Current = movieParam4Current,
+            movieParam4Tail = movieParam4Tail,
+            movieParam4Options = movieParam4Options,
         )
     }
 

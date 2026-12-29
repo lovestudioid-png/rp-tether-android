@@ -324,38 +324,86 @@ class PtpProtocolTest {
     }
 
     @Test
-    fun parseEosEvents_capturesRawDumpsForMovieParam4() {
-        // Record 1: EC_EOS_AVAIL_LIST_CHANGED for 0xD1CD with 6 uint32 entries matching real EOS RP PAL payload
-        val words = intArrayOf(0x24, 0x0, 0x5, 0x9C4, 0xC, 0x0)
-        val availRecSize = 20 + words.size * 4
-        // Record 2: EC_EOS_PROP_VALUE_CHANGED for 0xD1CD with 12 bytes of value payload
-        val propRecSize = 12 + 12
+    fun parseEosEvents_decodesMovieParam4StructAndRoundTripsPayload() {
+        // Real EOS RP PAL MovieParam4 (0xD1CD) 36-byte entries:
+        // Entry 0: 4K 25p IPB; Entry 1: 1080 50p IPB
+        val entry0 = intArrayOf(0x24, 0, 5, 2500, 12, 0, 3, 1, 0)
+        val entry1 = intArrayOf(0x24, 0, 0, 5000, 24, 0, 3, 1, 0)
+        val availRecSize = 20 + (entry0.size + entry1.size) * 4
+
+        // Real EOS RP current value (44 bytes = 0x2C): 1080 25p IPB with tail (0, 0)
+        val cur = intArrayOf(0x2C, 0, 0, 2500, 12, 0, 3, 1, 0, 0, 0)
+        val propRecSize = 12 + cur.size * 4
 
         val buf = ByteBuffer.allocate(availRecSize + propRecSize).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(availRecSize)
         buf.putInt(CanonEosConstants.EC_EOS_AVAIL_LIST_CHANGED)
         buf.putInt(CanonEosConstants.DPC_EOS_MOVIE_PARAM4)
-        buf.putInt(0x04) // dataType
-        buf.putInt(words.size)
-        words.forEach { buf.putInt(it) }
+        buf.putInt(0x03) // dataType
+        buf.putInt(2)    // count
+        entry0.forEach { buf.putInt(it) }
+        entry1.forEach { buf.putInt(it) }
 
         buf.putInt(propRecSize)
         buf.putInt(CanonEosConstants.EC_EOS_PROP_VALUE_CHANGED)
         buf.putInt(CanonEosConstants.DPC_EOS_MOVIE_PARAM4)
-        buf.putInt(0x24)
-        buf.putInt(0x05)
-        buf.putInt(0x9C4)
+        cur.forEach { buf.putInt(it) }
 
         val batch = PtpProtocol.parseEosEvents(buf.array())
+        val opts = batch.movieParam4Options
+        assertNotNull(opts)
+        assertEquals(2, opts!!.size)
+        assertEquals("4K 25p", opts[0].label)
+        assertEquals("1080 50p", opts[1].label)
+        // Must NOT leak raw struct words into legacy availableValues[0xD1CD]
+        assertEquals(null, batch.availableValues[CanonEosConstants.DPC_EOS_MOVIE_PARAM4])
+
+        val current = batch.movieParam4Current
+        assertNotNull(current)
+        assertEquals("1080 25p", current!!.label)
+        assertArrayEquals(intArrayOf(0, 0), batch.movieParam4Tail)
+
+        // Encoded write payload must be 52 bytes total: [52][0xD1CD][0x2C][w1..w8][tail0][tail1]
+        val writePayload = PtpProtocol.encodeMovieParam4Payload(opts[0], tail0 = 0, tail1 = 0)
+        assertEquals(52, writePayload.size)
+        val wBuf = ByteBuffer.wrap(writePayload).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(52, wBuf.int)
+        assertEquals(CanonEosConstants.DPC_EOS_MOVIE_PARAM4, wBuf.int)
+        assertEquals(0x2C, wBuf.int)
+        assertEquals(0, wBuf.int)
+        assertEquals(5, wBuf.int)
+        assertEquals(2500, wBuf.int)
+        assertEquals(12, wBuf.int)
+        assertEquals(0, wBuf.int)
+        assertEquals(3, wBuf.int)
+        assertEquals(1, wBuf.int)
+        assertEquals(0, wBuf.int)
+        assertEquals(0, wBuf.int)
+        assertEquals(0, wBuf.int)
+
         val availDump = batch.rawAvailDumps[CanonEosConstants.DPC_EOS_MOVIE_PARAM4]
         assertNotNull(availDump)
-        assertTrue(availDump!!.contains("sz=$availRecSize"))
-        assertTrue(availDump.contains("cnt=6"))
-        assertTrue(availDump.contains("C4 09 00 00")) // 0x000009C4 little-endian = 2500 (25.00 fps)
+        assertTrue(availDump!!.contains("cnt=2"))
+        assertTrue(availDump.contains("C4 09 00 00"))
+    }
 
-        val propDump = batch.rawPropDumps[CanonEosConstants.DPC_EOS_MOVIE_PARAM4]
-        assertNotNull(propDump)
-        assertTrue(propDump!!.contains("len=12"))
-        assertTrue(propDump.contains("24 00 00 00"))
+    @Test
+    fun eosImageFormat_packAndUnpack_roundTripsSingleAndDualFormats() {
+        // Real EOS RP L Fine (0x03FF) from EC_EOS_PROP_VALUE_CHANGED
+        val lFinePayload = PtpProtocol.encodeEosImageFormatPayload(CanonEosConstants.DPC_EOS_IMAGE_FORMAT, 0x03FF)
+        assertEquals(28, lFinePayload.size) // 8 header + 4 n + 16 slot1
+        val unpackedLFine = PtpProtocol.unpackEosImageFormat(lFinePayload, 8, lFinePayload.size - 8)
+        assertNotNull(unpackedLFine)
+        assertEquals(0x03FF, unpackedLFine!!.first)
+
+        // C-RAW (0x0BFF)
+        val cRawPayload = PtpProtocol.encodeEosImageFormatPayload(CanonEosConstants.DPC_EOS_IMAGE_FORMAT, 0x0BFF)
+        assertEquals(28, cRawPayload.size)
+        assertEquals(0x0BFF, PtpProtocol.unpackEosImageFormat(cRawPayload, 8, cRawPayload.size - 8)?.first)
+
+        // RAW + L Fine (0x0C03)
+        val rawPlusLP = PtpProtocol.encodeEosImageFormatPayload(CanonEosConstants.DPC_EOS_IMAGE_FORMAT, 0x0C03)
+        assertEquals(44, rawPlusLP.size) // 8 header + 4 n + 16 slot1 + 16 slot2
+        assertEquals(0x0C03, PtpProtocol.unpackEosImageFormat(rawPlusLP, 8, rawPlusLP.size - 8)?.first)
     }
 }

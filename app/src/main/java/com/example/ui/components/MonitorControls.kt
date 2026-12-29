@@ -564,13 +564,20 @@ fun FloatingParameterDialTray(
                     }
 
                     QuickSettingsTab.VIDEO -> {
+                        val videoOptions = if (uiState.params.movieParam4Options.isNotEmpty()) {
+                            uiState.params.movieParam4Options.map {
+                                CanonEosConstants.EnumOption(it.optionCode, it.label)
+                            }
+                        } else {
+                            mergeOptions(CanonEosConstants.MOVIE_PARAM_OPTIONS, uiState.params.availableMovieParams) {
+                                CanonEosConstants.formatMovieParam(it)
+                            }
+                        }
                         MinimalDialRow(
                             title = "VIDEO RESOLUTION & FPS",
-                            options = mergeOptions(CanonEosConstants.MOVIE_PARAM_OPTIONS, uiState.params.availableMovieParams) {
-                                CanonEosConstants.formatMovieParam(it)
-                            },
+                            options = videoOptions,
                             selectedCode = uiState.params.movieParamCode,
-                            lockedReason = caps.movieParam.lockReason,
+                            lockedReason = if (uiState.isRecordingVideo) "Stop REC to change" else caps.movieParam.lockReason,
                             onSelect = onSetMovieParam,
                             padded = false,
                         )

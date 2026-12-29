@@ -140,8 +140,8 @@ data class CameraParameters(
     val wbShiftGm: Int = 0,            // -9..+9
     val pictureStyleCode: Int = 0x81,  // Standard
     val colorSpaceCode: Int = 0x01,    // sRGB
-    val imageFormatCode: Int = 0x0013, // L Fine
-    val movieParamCode: Int = 0x0201,  // 1080 24p
+    val imageFormatCode: Int = 0x03FF, // L Fine (libgphoto2 EOS ImageFormat)
+    val movieParamCode: Int = 0x0201,  // 1080 24p (legacy fallback)
     val movieSoundCode: Int = 0x00,    // Auto
     val aspectRatioCode: Int = 0x00,   // 3:2
     val highIsoNrCode: Int = 0x02,     // Standard
@@ -164,6 +164,10 @@ data class CameraParameters(
     val availablePictureStyles: List<Int> = emptyList(),
     val availableImageFormats: List<Int> = emptyList(),
     val availableMovieParams: List<Int> = emptyList(),
+    val movieParam4Options: List<com.example.usb.PtpProtocol.MovieParam4Entry> = emptyList(),
+    val movieParam4Current: com.example.usb.PtpProtocol.MovieParam4Entry? = null,
+    val movieParam4Tail0: Int = 0,
+    val movieParam4Tail1: Int = 0,
     val availableWhiteBalances: List<Int> = emptyList(),
     val availableDriveModes: List<Int> = emptyList(),
     val availableMeteringModes: List<Int> = emptyList(),
@@ -181,7 +185,10 @@ data class CameraParameters(
     val pictureStyleShortLabel: String get() = CanonEosConstants.formatPictureStyleShort(pictureStyleCode)
     val colorSpaceLabel: String get() = CanonEosConstants.formatColorSpace(colorSpaceCode)
     val imageFormatLabel: String get() = CanonEosConstants.formatImageFormat(imageFormatCode)
-    val movieParamLabel: String get() = CanonEosConstants.formatMovieParam(movieParamCode)
+    val movieParamLabel: String get() =
+        movieParam4Current?.label
+            ?: movieParam4Options.find { it.optionCode == movieParamCode }?.label
+            ?: CanonEosConstants.formatMovieParam(movieParamCode)
     val movieSoundLabel: String get() = CanonEosConstants.formatMovieSound(movieSoundCode)
     val aspectRatioLabel: String get() = CanonEosConstants.formatAspectRatio(aspectRatioCode)
     val highIsoNrLabel: String get() = CanonEosConstants.formatHighIsoNr(highIsoNrCode)
