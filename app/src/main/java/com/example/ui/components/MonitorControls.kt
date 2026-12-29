@@ -341,18 +341,7 @@ fun FloatingParameterDialTray(
                 )
             }
         }
-        ActiveDial.FOCUS -> {
-            FocusWheelDeck(
-                uiState = uiState,
-                focusPeakingActive = focusPeakingActive,
-                onFocusWheelDelta = onFocusWheelDelta,
-                onSetFocusWheelSpeed = onSetFocusWheelSpeed,
-                onToggleManualFocusLock = onToggleManualFocusLock,
-                onDriveLens = onDriveLens,
-                onTogglePeaking = onTogglePeaking,
-                onCycleZoom = onCycleZoom,
-            )
-        }
+        ActiveDial.FOCUS -> Unit // Handled by dual vertical MF rails (assist left + wheel right)
         ActiveDial.QUICK -> {
             val isVideo = uiState.params.isVideoMode
             val modeAccent = if (isVideo) TallyCrimson else OpticalCyan

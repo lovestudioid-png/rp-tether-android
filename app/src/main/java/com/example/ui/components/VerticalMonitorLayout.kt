@@ -306,6 +306,11 @@ internal fun VerticalMonitorLayout(
     onDriveLens: (Int) -> Unit,
     onFocusWheelDelta: (Int) -> Unit = {},
     onFocusWheelRelease: () -> Unit = {},
+    onFocusHoldStart: (Int) -> Unit = {},
+    onFocusHoldStop: () -> Unit = {},
+    onSetFocusNearLimit: () -> Unit = {},
+    onSetFocusFarLimit: () -> Unit = {},
+    onClearFocusLimits: () -> Unit = {},
     onSetFocusWheelSpeed: (com.example.usb.FocusWheelSpeed) -> Unit = {},
     onToggleManualFocusLock: () -> Unit = {},
     onResyncSettings: () -> Unit,
@@ -841,7 +846,31 @@ internal fun VerticalMonitorLayout(
                     }
                 }
 
-                // Slim vertical right-side Manual Focus wheel rail (keeps preview unobstructed!)
+                // Slim vertical LEFT-side MF Assist Rail (keeps preview center unobstructed)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !uiState.cleanHudMode && uiState.activeDial == ActiveDial.FOCUS,
+                    enter = androidx.compose.animation.slideInHorizontally { -it } + fadeIn(),
+                    exit = androidx.compose.animation.slideOutHorizontally { -it } + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .fillMaxHeight()
+                        .padding(top = 42.dp, bottom = 6.dp),
+                ) {
+                    com.example.ui.components.VerticalFocusAssistRail(
+                        uiState = uiState,
+                        focusPeakingActive = preferences.showFocusPeaking,
+                        onToggleManualFocusLock = onToggleManualFocusLock,
+                        onSetFocusWheelSpeed = onSetFocusWheelSpeed,
+                        onTogglePeaking = onTogglePeaking,
+                        onCycleZoom = onCycleZoom,
+                        onSetNearLimit = onSetFocusNearLimit,
+                        onSetFarLimit = onSetFocusFarLimit,
+                        onClearLimits = onClearFocusLimits,
+                        onClose = { onSelectDial(ActiveDial.FOCUS) },
+                    )
+                }
+
+                // Slim vertical RIGHT-side pure Follow-Focus Wheel Rail (with press-and-hold arrows)
                 androidx.compose.animation.AnimatedVisibility(
                     visible = !uiState.cleanHudMode && uiState.activeDial == ActiveDial.FOCUS,
                     enter = androidx.compose.animation.slideInHorizontally { it } + fadeIn(),
@@ -853,15 +882,10 @@ internal fun VerticalMonitorLayout(
                 ) {
                     com.example.ui.components.VerticalFocusWheelRail(
                         uiState = uiState,
-                        focusPeakingActive = preferences.showFocusPeaking,
                         onFocusWheelDelta = onFocusWheelDelta,
                         onFocusWheelRelease = onFocusWheelRelease,
-                        onSetFocusWheelSpeed = onSetFocusWheelSpeed,
-                        onToggleManualFocusLock = onToggleManualFocusLock,
-                        onDriveLens = onDriveLens,
-                        onTogglePeaking = onTogglePeaking,
-                        onCycleZoom = onCycleZoom,
-                        onClose = { onSelectDial(ActiveDial.FOCUS) },
+                        onFocusHoldStart = onFocusHoldStart,
+                        onFocusHoldStop = onFocusHoldStop,
                     )
                 }
 

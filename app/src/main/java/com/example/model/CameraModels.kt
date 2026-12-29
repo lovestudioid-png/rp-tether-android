@@ -281,6 +281,8 @@ data class CameraUiState(
     val activeDial: ActiveDial = ActiveDial.NONE,
     val manualFocusLock: Boolean = false,
     val focusWheelSpeed: com.example.usb.FocusWheelSpeed = com.example.usb.FocusWheelSpeed.NORMAL,
+    val focusRange: com.example.usb.FocusRangeState = com.example.usb.FocusRangeState(),
+    val focusLimitHitTick: Int = 0,
     val quickSettingsTab: QuickSettingsTab = QuickSettingsTab.PHOTO,
     val gallerySource: GallerySource = GallerySource.SD_CARD,
     val galleryItems: List<CameraGalleryItem> = emptyList(),

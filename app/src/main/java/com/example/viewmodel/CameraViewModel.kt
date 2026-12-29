@@ -46,6 +46,7 @@ import com.example.usb.DetectedUsbDevice
 import com.example.usb.EosRpCapabilities
 import com.example.usb.EosRpDialMode
 import com.example.usb.EosRpDialTracker
+import com.example.usb.FocusRangeState
 import com.example.usb.FocusWheelMath
 import com.example.usb.FocusWheelSpeed
 import com.example.usb.FrameAnalyzer
@@ -74,6 +75,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = MonitorPreferencesRepository(application)
@@ -112,7 +114,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val propertyWriteMutex = Mutex()
     private val pendingFocusNotches = java.util.concurrent.atomic.AtomicInteger(0)
     private var focusDriveJob: Job? = null
+    private var focusHoldJob: Job? = null
     private var mfAfSyncJob: Job? = null
+    @Volatile
+    private var lastFocusLimitHapticMs: Long = 0L
     @Volatile
     private var lastAfDisabledBannerMs: Long = 0L
     @Volatile
@@ -178,6 +183,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         recordingElapsedSec = 0,
                         isHalfPressed = false,
                         activeDial = ActiveDial.NONE,
+                        focusRange = FocusRangeState(),
                         statusBanner = "Camera disconnected from USB-C",
                     )
                 }
@@ -517,6 +523,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     isRecordingVideo = false,
                     recordingElapsedSec = 0,
                     activeDial = ActiveDial.NONE,
+                    focusRange = FocusRangeState(),
                     statusBanner = "Disconnected safely",
                 )
             }
@@ -1292,6 +1299,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun stopSessionLoops() {
+        focusDriveJob?.cancel()
+        focusDriveJob = null
+        focusHoldJob?.cancel()
+        focusHoldJob = null
+        pendingFocusNotches.set(0)
         liveViewJob?.cancel()
         liveViewJob = null
         eventPollJob?.cancel()
@@ -1867,6 +1879,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         } else {
             pendingFocusNotches.set(0)
+            onFocusHoldStop()
             if (autoEnabledPeakingForMf) {
                 autoEnabledPeakingForMf = false
                 viewModelScope.launch { prefsRepo.setShowFocusPeaking(false) }
@@ -1903,6 +1916,104 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun notifyFocusLimitHit(direction: Int, hardwareStop: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (now - lastFocusLimitHapticMs >= 450L) {
+            lastFocusLimitHapticMs = now
+            _uiState.update { it.copy(focusLimitHitTick = it.focusLimitHitTick + 1) }
+        }
+        val side = if (direction < 0) "NEAR" else "FAR (∞)"
+        if (hardwareStop) {
+            showBanner("MF hard stop reached ($side)")
+            appendLog("MF limit detected from lens ($side)")
+        }
+    }
+
+    fun setFocusNearLimit() {
+        _uiState.update { it.copy(focusRange = it.focusRange.markNearLimitHere()) }
+        val r = _uiState.value.focusRange
+        val spanNote = if (r.hasCalibratedSpan) " (${r.farLimitSteps!! - r.nearLimitSteps!!} steps)" else ""
+        showBanner("MF near limit set$spanNote")
+        appendLog("MF near limit marked at pos=${r.positionSteps}$spanNote")
+    }
+
+    fun setFocusFarLimit() {
+        _uiState.update { it.copy(focusRange = it.focusRange.markFarLimitHere()) }
+        val r = _uiState.value.focusRange
+        val spanNote = if (r.hasCalibratedSpan) " (${r.farLimitSteps!! - r.nearLimitSteps!!} steps)" else ""
+        showBanner("MF far (∞) limit set$spanNote")
+        appendLog("MF far limit marked at pos=${r.positionSteps}$spanNote")
+    }
+
+    fun clearFocusLimits() {
+        _uiState.update { it.copy(focusRange = it.focusRange.clear()) }
+        showBanner("MF focus limits cleared")
+        appendLog("MF focus limits cleared")
+    }
+
+    /**
+     * Continuously drives the lens while ▲ ∞ (+1) or ▼ N (-1) is held down.
+     * Respects calibrated near/far limits and stops immediately on release or lens end-stop.
+     */
+    fun onFocusHoldStart(direction: Int) {
+        if (direction == 0) return
+        val dir = direction.sign
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        if (!_uiState.value.isConnected) return
+        pendingFocusNotches.set(0)
+        focusHoldJob?.cancel()
+        if (!_uiState.value.focusRange.canDrive(dir)) {
+            notifyFocusLimitHit(dir)
+            return
+        }
+        focusHoldJob = viewModelScope.launch {
+            focusDriveJob?.join()
+            while (isActive && _uiState.value.isConnected) {
+                val state = _uiState.value
+                val remaining = state.focusRange.remainingSteps(dir)
+                if (remaining <= 0) {
+                    notifyFocusLimitHit(dir)
+                    break
+                }
+                val speed = state.focusWheelSpeed
+                val desiredCode = FocusWheelMath.holdStepCodeForSpeed(dir, speed)
+                val desiredMag = kotlin.math.abs(FocusWheelMath.stepDeltaForCode(desiredCode)).coerceAtLeast(1)
+                val stepSize = desiredMag.coerceAtMost(remaining).coerceIn(1, 3)
+                val stepCode = FocusWheelMath.stepCodeFor(dir, stepSize)
+                val stepDelta = dir * stepSize
+
+                val rc = controller.driveLensDetailed(stepCode, quiet = true)
+                when (rc) {
+                    CanonEosConstants.RC_OK -> {
+                        _uiState.update { it.copy(focusRange = it.focusRange.applyExecutedSteps(stepDelta)) }
+                        if (!_uiState.value.focusRange.canDrive(dir)) {
+                            notifyFocusLimitHit(dir)
+                            break
+                        }
+                        delay(speed.holdDelayMs)
+                    }
+                    CanonEosConstants.RC_DEVICE_BUSY -> {
+                        delay(55L)
+                    }
+                    else -> {
+                        _uiState.update { it.copy(focusRange = it.focusRange.markHardwareStop(dir)) }
+                        notifyFocusLimitHit(dir, hardwareStop = true)
+                        appendLog("MF hold stop (${CanonEosConstants.responseCodeLabel(rc)})")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    fun onFocusHoldStop() {
+        focusHoldJob?.cancel()
+        focusHoldJob = null
+    }
+
     /**
      * Immediately stops queued focus steps when the user lifts their finger off the wheel,
      * eliminating inertia tail / post-drag focus breathing.
@@ -1922,6 +2033,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         if (!_uiState.value.isConnected) return
+        val dir = notches.sign
+        if (!_uiState.value.focusRange.canDrive(dir)) {
+            pendingFocusNotches.set(0)
+            notifyFocusLimitHit(dir)
+            return
+        }
+        if (focusHoldJob?.isActive == true) {
+            onFocusHoldStop()
+        }
         pendingFocusNotches.updateAndGet { current ->
             FocusWheelMath.mergePending(current, notches)
         }
@@ -1934,12 +2054,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             while (isActive && _uiState.value.isConnected) {
                 val pending = pendingFocusNotches.get()
                 if (pending == 0) break
-                val speed = _uiState.value.focusWheelSpeed
-                val decision = FocusWheelMath.nextDriveStep(pending, speed) ?: break
+                val state = _uiState.value
+                val dir = pending.sign
+                val remaining = state.focusRange.remainingSteps(dir)
+                if (remaining <= 0) {
+                    pendingFocusNotches.set(0)
+                    notifyFocusLimitHit(dir)
+                    break
+                }
+                val speed = state.focusWheelSpeed
+                val decision = FocusWheelMath.nextDriveStep(pending, speed, maxStepAllowed = remaining) ?: break
                 val rc = controller.driveLensDetailed(decision.stepCode, quiet = true)
                 when (rc) {
                     CanonEosConstants.RC_OK -> {
                         pendingFocusNotches.addAndGet(-decision.consumedNotches)
+                        _uiState.update { it.copy(focusRange = it.focusRange.applyExecutedSteps(decision.stepDelta)) }
+                        if (!_uiState.value.focusRange.canDrive(dir)) {
+                            pendingFocusNotches.set(0)
+                            notifyFocusLimitHit(dir)
+                            break
+                        }
                         delay(18L)
                     }
                     CanonEosConstants.RC_DEVICE_BUSY -> {
@@ -1947,15 +2081,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         val retryRc = controller.driveLensDetailed(decision.stepCode, quiet = true)
                         if (retryRc == CanonEosConstants.RC_OK) {
                             pendingFocusNotches.addAndGet(-decision.consumedNotches)
+                            _uiState.update { it.copy(focusRange = it.focusRange.applyExecutedSteps(decision.stepDelta)) }
+                            if (!_uiState.value.focusRange.canDrive(dir)) {
+                                pendingFocusNotches.set(0)
+                                notifyFocusLimitHit(dir)
+                                break
+                            }
                             delay(24L)
+                        } else if (retryRc == CanonEosConstants.RC_DEVICE_BUSY) {
+                            pendingFocusNotches.set(0)
+                            break
                         } else {
                             pendingFocusNotches.set(0)
+                            _uiState.update { it.copy(focusRange = it.focusRange.markHardwareStop(dir)) }
+                            notifyFocusLimitHit(dir, hardwareStop = true)
+                            appendLog("MF wheel stop (${CanonEosConstants.responseCodeLabel(retryRc)})")
                             break
                         }
                     }
                     else -> {
                         pendingFocusNotches.set(0)
-                        showBanner("Lens did not accept MF drive (${CanonEosConstants.responseCodeLabel(rc)})")
+                        _uiState.update { it.copy(focusRange = it.focusRange.markHardwareStop(dir)) }
+                        notifyFocusLimitHit(dir, hardwareStop = true)
+                        appendLog("MF wheel stop (${CanonEosConstants.responseCodeLabel(rc)})")
                         break
                     }
                 }
@@ -1969,11 +2117,28 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         if (!_uiState.value.isConnected) return
-        // Single-tap nudges take precedence over any queued wheel drag so direction is crisp.
+        val delta = FocusWheelMath.stepDeltaForCode(stepCode)
+        val dir = delta.sign
+        if (dir != 0 && !_uiState.value.focusRange.canDrive(dir)) {
+            notifyFocusLimitHit(dir)
+            return
+        }
+        // Single-tap nudges take precedence over any queued wheel drag or hold so direction is crisp.
         pendingFocusNotches.set(0)
+        onFocusHoldStop()
         viewModelScope.launch {
             focusDriveJob?.join()
-            controller.driveLensDetailed(stepCode, quiet = false)
+            val rc = controller.driveLensDetailed(stepCode, quiet = false)
+            when (rc) {
+                CanonEosConstants.RC_OK -> if (delta != 0) {
+                    _uiState.update { it.copy(focusRange = it.focusRange.applyExecutedSteps(delta)) }
+                }
+                CanonEosConstants.RC_DEVICE_BUSY -> Unit
+                else -> if (dir != 0) {
+                    _uiState.update { it.copy(focusRange = it.focusRange.markHardwareStop(dir)) }
+                    notifyFocusLimitHit(dir, hardwareStop = true)
+                }
+            }
         }
     }
 

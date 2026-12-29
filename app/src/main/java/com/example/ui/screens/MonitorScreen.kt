@@ -199,6 +199,11 @@ fun MonitorScreen(
     onDriveLens: (Int) -> Unit,
     onFocusWheelDelta: (Int) -> Unit = {},
     onFocusWheelRelease: () -> Unit = {},
+    onFocusHoldStart: (Int) -> Unit = {},
+    onFocusHoldStop: () -> Unit = {},
+    onSetFocusNearLimit: () -> Unit = {},
+    onSetFocusFarLimit: () -> Unit = {},
+    onClearFocusLimits: () -> Unit = {},
     onSetFocusWheelSpeed: (com.example.usb.FocusWheelSpeed) -> Unit = {},
     onToggleManualFocusLock: () -> Unit = {},
     onResyncSettings: () -> Unit,
@@ -335,6 +340,11 @@ fun MonitorScreen(
             onDriveLens = onDriveLens,
             onFocusWheelDelta = onFocusWheelDelta,
             onFocusWheelRelease = onFocusWheelRelease,
+            onFocusHoldStart = onFocusHoldStart,
+            onFocusHoldStop = onFocusHoldStop,
+            onSetFocusNearLimit = onSetFocusNearLimit,
+            onSetFocusFarLimit = onSetFocusFarLimit,
+            onClearFocusLimits = onClearFocusLimits,
             onSetFocusWheelSpeed = onSetFocusWheelSpeed,
             onToggleManualFocusLock = onToggleManualFocusLock,
             onResyncSettings = onResyncSettings,
@@ -458,7 +468,27 @@ fun MonitorScreen(
                     )
                 }
 
-                // Fixed Preview Viewport (never covered by exposure or WB wheels)
+                // LEFT OUTER END: MF Assist Rail (outside preview Box — 0px covering live view!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !uiState.cleanHudMode && uiState.activeDial == ActiveDial.FOCUS,
+                    enter = fadeIn() + slideInHorizontally { -it },
+                    exit = fadeOut() + slideOutHorizontally { -it },
+                ) {
+                    com.example.ui.components.VerticalFocusAssistRail(
+                        uiState = uiState,
+                        focusPeakingActive = preferences.showFocusPeaking,
+                        onToggleManualFocusLock = onToggleManualFocusLock,
+                        onSetFocusWheelSpeed = onSetFocusWheelSpeed,
+                        onTogglePeaking = onTogglePeaking,
+                        onCycleZoom = onCycleZoom,
+                        onSetNearLimit = onSetFocusNearLimit,
+                        onSetFarLimit = onSetFocusFarLimit,
+                        onClearLimits = onClearFocusLimits,
+                        onClose = { onSelectDial(ActiveDial.FOCUS) },
+                    )
+                }
+
+                // Fixed Preview Viewport (never covered by exposure, WB, or MF rails)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -899,30 +929,6 @@ fun MonitorScreen(
                     }
                 }
 
-                // Slim vertical right-side Manual Focus wheel rail (keeps preview unobstructed!)
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !uiState.cleanHudMode && uiState.activeDial == ActiveDial.FOCUS,
-                    enter = androidx.compose.animation.slideInHorizontally { it } + fadeIn(),
-                    exit = androidx.compose.animation.slideOutHorizontally { it } + fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .fillMaxHeight()
-                        .padding(top = 42.dp, bottom = 6.dp),
-                ) {
-                    com.example.ui.components.VerticalFocusWheelRail(
-                        uiState = uiState,
-                        focusPeakingActive = preferences.showFocusPeaking,
-                        onFocusWheelDelta = onFocusWheelDelta,
-                        onFocusWheelRelease = onFocusWheelRelease,
-                        onSetFocusWheelSpeed = onSetFocusWheelSpeed,
-                        onToggleManualFocusLock = onToggleManualFocusLock,
-                        onDriveLens = onDriveLens,
-                        onTogglePeaking = onTogglePeaking,
-                        onCycleZoom = onCycleZoom,
-                        onClose = { onSelectDial(ActiveDial.FOCUS) },
-                    )
-                }
-
                 // Mechanical shutter blackout flash
                 if (animatedFlash > 0.01f) {
                     Box(
@@ -933,6 +939,21 @@ fun MonitorScreen(
                     )
                 }
                 } // End Preview Viewport Box
+
+                // RIGHT OUTER END: Pure vertical Follow-Focus Wheel Rail (0px covering live view!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !uiState.cleanHudMode && uiState.activeDial == ActiveDial.FOCUS,
+                    enter = fadeIn() + slideInHorizontally { it },
+                    exit = fadeOut() + slideOutHorizontally { it },
+                ) {
+                    com.example.ui.components.VerticalFocusWheelRail(
+                        uiState = uiState,
+                        onFocusWheelDelta = onFocusWheelDelta,
+                        onFocusWheelRelease = onFocusWheelRelease,
+                        onFocusHoldStart = onFocusHoldStart,
+                        onFocusHoldStop = onFocusHoldStop,
+                    )
+                }
 
                 // RIGHT OUTER END: Tv / Av / ISO / EV wheel, or KELVIN wheel when WB is active
                 androidx.compose.animation.AnimatedVisibility(
