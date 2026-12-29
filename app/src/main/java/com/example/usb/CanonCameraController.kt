@@ -3,7 +3,9 @@ package com.example.usb
 import android.graphics.Bitmap
 import com.example.model.CameraGalleryItem
 import com.example.model.MediaKind
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * High-level Canon EOS PTP-over-USB controller handling session lifecycle,
@@ -101,6 +103,31 @@ class CanonCameraController(
         }
     }
 
+    /**
+     * Always runs non-cancellably after Touch AF / DoAF / Half-Press so the EOS RP
+     * never stays stuck holding a virtual shutter press or AF lock (which makes
+     * every camera dial, button, and USB write report BUSY).
+     */
+    suspend fun releaseFocusAndUnlock(releaseHalfPress: Boolean = true) = withContext(NonCancellable) {
+        if (!transport.isOpen) return@withContext
+        try {
+            if (releaseHalfPress) {
+                transport.transact(
+                    CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF,
+                    intArrayOf(CanonEosConstants.RELEASE_HALF_PRESS),
+                    timeoutMs = 1000,
+                )
+            }
+            transport.transact(CanonEosConstants.OC_EOS_AF_CANCEL, timeoutMs = 1000)
+            if (runtimeCaps.supportsUiLock) {
+                transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
+            }
+            drainEventQueue(maxPages = 2)
+            consecutiveBusyCount = 0
+        } catch (_: Exception) {
+        }
+    }
+
     suspend fun openEosSession(): Result<PtpProtocol.DeviceInfoSummary?> {
         // 1. Open PTP Session (sessionId = 1)
         val openRes = transport.transact(CanonEosConstants.OC_OPEN_SESSION, intArrayOf(1))
@@ -136,7 +163,7 @@ class CanonCameraController(
     suspend fun closeEosSession() {
         if (!transport.isOpen) return
         try {
-            setProperty(CanonEosConstants.DPC_EOS_EVF_OUTPUT_DEVICE, CanonEosConstants.EVF_OUTPUT_TFT)
+            setProperty(CanonEosConstants.DPC_EOS_EVF_OUTPUT_DEVICE, CanonEosConstants.EVF_OUTPUT_TFT, allowBusyRecovery = false)
             transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
             transport.transact(CanonEosConstants.OC_EOS_SET_REMOTE_MODE, intArrayOf(0), timeoutMs = 1500)
             transport.transact(CanonEosConstants.OC_CLOSE_SESSION, timeoutMs = 1500)
@@ -146,7 +173,6 @@ class CanonCameraController(
     }
 
     suspend fun setLiveViewEnabled(enabled: Boolean): Boolean {
-        val evfMode = setProperty(CanonEosConstants.DPC_EOS_EVF_MODE, if (enabled) 1 else 0)
         val primaryOut = if (!enabled) {
             CanonEosConstants.EVF_OUTPUT_TFT
         } else if (runtimeCaps.profile.preferPcOnlyEvfOutput) {
@@ -154,22 +180,44 @@ class CanonCameraController(
         } else {
             CanonEosConstants.EVF_OUTPUT_TFT_AND_PC
         }
-        var res = setProperty(CanonEosConstants.DPC_EOS_EVF_OUTPUT_DEVICE, primaryOut)
+        // Switch EVF output device (0xD1B0) cleanly without triggering aggressive busy-recovery storms.
+        // On EOS RP mirrorless bodies, EVF_MODE (0xD1B1) is often already 1 or returns 0x2019 while LCD is live.
+        var res = setPropertyDetailed(
+            CanonEosConstants.DPC_EOS_EVF_OUTPUT_DEVICE,
+            primaryOut,
+            allowBusyRecovery = false,
+        ).ok
         if (enabled && !res) {
-            // Fallback between PC-only and TFT+PC depending on what this body firmware accepts
             delay(80L)
             val fallbackOut = if (primaryOut == CanonEosConstants.EVF_OUTPUT_PC) {
                 CanonEosConstants.EVF_OUTPUT_TFT_AND_PC
             } else {
                 CanonEosConstants.EVF_OUTPUT_PC
             }
-            res = setProperty(CanonEosConstants.DPC_EOS_EVF_OUTPUT_DEVICE, fallbackOut)
+            res = setPropertyDetailed(
+                CanonEosConstants.DPC_EOS_EVF_OUTPUT_DEVICE,
+                fallbackOut,
+                allowBusyRecovery = false,
+            ).ok
+        }
+        delay(if (enabled) 60L else 80L)
+        val evfMode = setPropertyDetailed(
+            CanonEosConstants.DPC_EOS_EVF_MODE,
+            if (enabled) 1 else 0,
+            allowBusyRecovery = false,
+        ).ok
+        if (enabled && !res && evfMode) {
+            delay(60L)
+            res = setPropertyDetailed(
+                CanonEosConstants.DPC_EOS_EVF_OUTPUT_DEVICE,
+                primaryOut,
+                allowBusyRecovery = false,
+            ).ok
+        }
+        if (runtimeCaps.supportsUiLock) {
+            transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
         }
         if (enabled) {
-            // Re-assert UI unlock after switching EVF output so physical buttons remain responsive
-            if (runtimeCaps.supportsUiLock) {
-                transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
-            }
             delay(150L)
             drainEventQueue(maxPages = 2)
         }
@@ -211,11 +259,12 @@ class CanonCameraController(
         propertyCode: Int,
         value: Int,
         reUnlockAfter: Boolean = true,
+        allowBusyRecovery: Boolean = true,
     ): PropertyWriteResult {
         val payload = PtpProtocol.encodeEosPropertyPayload(propertyCode, value)
 
         // If the camera has been reporting consecutive busy errors, proactively unwind stuck locks/events first
-        if (consecutiveBusyCount >= 2) {
+        if (allowBusyRecovery && consecutiveBusyCount >= 2) {
             recoverFromBusy()
         }
 
@@ -230,9 +279,8 @@ class CanonCameraController(
             return PropertyWriteResult(true, res.responseCode, "OK")
         }
 
-        if (res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+        if (allowBusyRecovery && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
             consecutiveBusyCount++
-            // Drain backed-up event pages before trying UI_LOCK to avoid wedging the firmware
             drainEventQueue(maxPages = 2)
             delay(85L)
             res = transport.transact(
@@ -248,10 +296,12 @@ class CanonCameraController(
 
         // On EOS R/RP, keeping UI_UNLOCK active can cause shutter/aperture/ISO writes in M/Av/Tv
         // to reject with DeviceBusy, GeneralError, or AccessDenied until briefly wrapped in a single clean UI_LOCK.
-        val shouldRetryWithLock = res.responseCode == CanonEosConstants.RC_DEVICE_BUSY ||
-            res.responseCode == CanonEosConstants.RC_GENERAL_ERROR ||
-            res.responseCode == CanonEosConstants.RC_ACCESS_DENIED ||
-            res.responseCode == CanonEosConstants.RC_PARAMETER_NOT_SUPPORTED
+        val shouldRetryWithLock = allowBusyRecovery && (
+            res.responseCode == CanonEosConstants.RC_DEVICE_BUSY ||
+                res.responseCode == CanonEosConstants.RC_GENERAL_ERROR ||
+                res.responseCode == CanonEosConstants.RC_ACCESS_DENIED ||
+                res.responseCode == CanonEosConstants.RC_PARAMETER_NOT_SUPPORTED
+            )
 
         if (shouldRetryWithLock && runtimeCaps.supportsUiLock) {
             if (res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
@@ -281,15 +331,17 @@ class CanonCameraController(
                     drainEventQueue(maxPages = 2)
                 }
             } finally {
-                // Always release UI lock when acquired or after DeviceBusy so physical camera controls never hang on BUSY
+                // Always release UI lock non-cancellably so physical camera controls never hang on BUSY
                 if (lockRes.isOk || (reUnlockAfter && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY)) {
-                    delay(35L)
-                    transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
+                    withContext(NonCancellable) {
+                        delay(35L)
+                        transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
+                    }
                 }
             }
         }
 
-        if (res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+        if (allowBusyRecovery && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
             consecutiveBusyCount++
         } else if (res.isOk) {
             consecutiveBusyCount = 0
@@ -302,13 +354,26 @@ class CanonCameraController(
         return PropertyWriteResult(res.isOk, res.responseCode, label)
     }
 
-    suspend fun setProperty(propertyCode: Int, value: Int): Boolean {
-        return setPropertyDetailed(propertyCode, value, reUnlockAfter = true).ok
+    suspend fun setProperty(
+        propertyCode: Int,
+        value: Int,
+        allowBusyRecovery: Boolean = true,
+    ): Boolean {
+        return setPropertyDetailed(
+            propertyCode = propertyCode,
+            value = value,
+            reUnlockAfter = true,
+            allowBusyRecovery = allowBusyRecovery,
+        ).ok
     }
 
     suspend fun halfPressShutter(pressed: Boolean): Boolean {
         val op = if (pressed) CanonEosConstants.OC_EOS_REMOTE_RELEASE_ON else CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF
         val res = transport.transact(op, intArrayOf(CanonEosConstants.RELEASE_HALF_PRESS), timeoutMs = 2500)
+        if (!pressed && runtimeCaps.supportsUiLock) {
+            transport.transact(CanonEosConstants.OC_EOS_AF_CANCEL, timeoutMs = 1000)
+            transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
+        }
         return res.isOk
     }
 
@@ -323,33 +388,40 @@ class CanonCameraController(
             onLog("Half-press failed: ${CanonEosConstants.responseCodeLabel(halfOn.responseCode)}")
             return false
         }
-        delay(80)
-        val fullOn = transport.transact(
-            CanonEosConstants.OC_EOS_REMOTE_RELEASE_ON,
-            intArrayOf(CanonEosConstants.RELEASE_FULL_PRESS),
-            timeoutMs = 3000,
-        )
-        if (bulbHoldMs > 0L) {
-            delay(bulbHoldMs)
-        } else {
-            delay(60)
+        var fullOk = false
+        try {
+            delay(80)
+            val fullOn = transport.transact(
+                CanonEosConstants.OC_EOS_REMOTE_RELEASE_ON,
+                intArrayOf(CanonEosConstants.RELEASE_FULL_PRESS),
+                timeoutMs = 3000,
+            )
+            fullOk = fullOn.isOk
+            if (bulbHoldMs > 0L) {
+                delay(bulbHoldMs)
+            } else {
+                delay(60)
+            }
+            if (fullOk) {
+                onLog("Shutter released successfully")
+            } else {
+                onLog("Shutter release failed: ${CanonEosConstants.responseCodeLabel(fullOn.responseCode)}")
+            }
+        } finally {
+            withContext(NonCancellable) {
+                transport.transact(
+                    CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF,
+                    intArrayOf(CanonEosConstants.RELEASE_FULL_PRESS),
+                    timeoutMs = 3000,
+                )
+                transport.transact(
+                    CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF,
+                    intArrayOf(CanonEosConstants.RELEASE_HALF_PRESS),
+                    timeoutMs = 3000,
+                )
+            }
         }
-        transport.transact(
-            CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF,
-            intArrayOf(CanonEosConstants.RELEASE_FULL_PRESS),
-            timeoutMs = 3000,
-        )
-        transport.transact(
-            CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF,
-            intArrayOf(CanonEosConstants.RELEASE_HALF_PRESS),
-            timeoutMs = 3000,
-        )
-        if (fullOn.isOk) {
-            onLog("Shutter released successfully")
-        } else {
-            onLog("Shutter release failed: ${CanonEosConstants.responseCodeLabel(fullOn.responseCode)}")
-        }
-        return fullOn.isOk
+        return fullOk
     }
 
     suspend fun doAutoFocus(): Boolean {
@@ -369,13 +441,16 @@ class CanonCameraController(
         )
         if (pressed.isOk) {
             try {
-                delay(500L)
+                delay(450L)
             } finally {
-                transport.transact(
-                    CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF,
-                    intArrayOf(CanonEosConstants.RELEASE_HALF_PRESS),
-                    timeoutMs = 2500,
-                )
+                // NonCancellable ensures half-press is ALWAYS released even if user taps again mid-AF
+                withContext(NonCancellable) {
+                    transport.transact(
+                        CanonEosConstants.OC_EOS_REMOTE_RELEASE_OFF,
+                        intArrayOf(CanonEosConstants.RELEASE_HALF_PRESS),
+                        timeoutMs = 2500,
+                    )
+                }
             }
             return true
         }

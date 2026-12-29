@@ -51,7 +51,9 @@ import com.example.usb.MediaStoreSaver
 import com.example.usb.PtpProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -530,7 +532,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     overlayMaskBitmap = null,
                 )
             }
-            viewModelScope.launch { controller.setLiveViewEnabled(false) }
+            viewModelScope.launch {
+                propertyWriteMutex.withLock {
+                    isPropertyBusy.set(true)
+                    try {
+                        delay(25L)
+                        controller.setLiveViewEnabled(false)
+                    } finally {
+                        isPropertyBusy.set(false)
+                    }
+                }
+            }
         }
     }
 
@@ -921,6 +933,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         batch.availableValues.forEach { (prop, list) ->
+            if (list.isNotEmpty() && prop in setOf(
+                    CanonEosConstants.DPC_EOS_IMAGE_FORMAT,
+                    CanonEosConstants.DPC_EOS_MOV_SIZE,
+                    CanonEosConstants.DPC_EOS_MOVIE_PARAM,
+                    CanonEosConstants.DPC_EOS_MOVIE_PARAM2,
+                    CanonEosConstants.DPC_EOS_MOVIE_PARAM3,
+                    CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
+                )
+            ) {
+                val hexList = list.take(12).joinToString(",") { "0x${it.toString(16).uppercase()}" }
+                appendLog("EOS avail 0x${prop.toString(16).uppercase()} (${list.size}): [$hexList]")
+            }
             p = when (prop) {
                 CanonEosConstants.DPC_EOS_APERTURE -> p.copy(availableApertures = list)
                 CanonEosConstants.DPC_EOS_SHUTTER_SPEED -> p.copy(availableShutters = list)
@@ -1338,16 +1362,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 isPropertyBusy.set(true)
                 try {
                     delay(25L)
-                    var res = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_MOVIE_PARAM, code)
+                    val availHex = _uiState.value.params.availableMovieParams
+                        .take(12)
+                        .joinToString(",") { "0x${it.toString(16).uppercase()}" }
+                    var res = controller.setPropertyDetailed(
+                        CanonEosConstants.DPC_EOS_MOVIE_PARAM,
+                        code,
+                        allowBusyRecovery = true,
+                    )
                     if (!res.ok) {
-                        val fallbackRes = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_MOV_SIZE, code)
-                        if (fallbackRes.ok) {
-                            res = fallbackRes
+                        val rBb = controller.setPropertyDetailed(
+                            CanonEosConstants.DPC_EOS_MOV_SIZE,
+                            code,
+                            allowBusyRecovery = false,
+                        )
+                        if (rBb.ok) {
+                            res = rBb
                         } else {
-                            appendLog(
-                                "Video Res write failed: 0xD1BE=${res.label}, 0xD1BB=${fallbackRes.label} " +
-                                    "(code=0x${code.toString(16).uppercase()})"
+                            val rCd = controller.setPropertyDetailed(
+                                CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
+                                code,
+                                allowBusyRecovery = false,
                             )
+                            if (rCd.ok) {
+                                res = rCd
+                            } else {
+                                appendLog(
+                                    "Video Res write failed (code=0x${code.toString(16).uppercase()}): " +
+                                        "0xD1BE=${res.label}, 0xD1BB=${rBb.label}, 0xD1CD=${rCd.label}, avail=[$availHex]"
+                                )
+                            }
                         }
                     }
                     if (res.ok) {
@@ -1355,12 +1399,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         appendLog("Set Video Res/FPS -> ${CanonEosConstants.formatMovieParam(code)}")
                     } else {
                         val mode = _uiState.value.params.shootingModeLabel
+                        if (res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                            controller.releaseFocusAndUnlock(releaseHalfPress = false)
+                        }
                         showBanner(
                             CanonEosConstants.describeWriteError(
                                 CanonEosConstants.DPC_EOS_MOVIE_PARAM,
                                 res.responseCode,
                                 mode,
-                            ) + " (check Protocol Log for 0xD1CD bytes)"
+                            ) + " — check Protocol Log"
                         )
                     }
                     controller.drainEventQueue(maxPages = 2)
@@ -1408,8 +1455,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             propertyWriteMutex.withLock {
                 isPropertyBusy.set(true)
                 try {
-                    val ok = controller.unlockCameraUi()
-                    showBanner(if (ok) "Camera buttons unlocked" else "Camera kept controls restricted")
+                    controller.releaseFocusAndUnlock(releaseHalfPress = true)
+                    showBanner("AF released & camera controls unlocked")
                 } finally {
                     isPropertyBusy.set(false)
                 }
@@ -1436,22 +1483,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showBanner("Connect your Canon camera via USB to adjust settings")
             return
         }
+        val isModeLockedAfProp = propCode == CanonEosConstants.DPC_EOS_AF_MODE
         viewModelScope.launch {
             propertyWriteMutex.withLock {
                 isPropertyBusy.set(true)
                 try {
                     // Brief yield so an in-flight EVF read releases the USB mutex cleanly before write
                     delay(25L)
-                    var res = controller.setPropertyDetailed(propCode, value)
+                    var res = controller.setPropertyDetailed(
+                        propCode,
+                        value,
+                        allowBusyRecovery = !isModeLockedAfProp,
+                    )
                     // One full self-healing recovery pass if firmware is wedged in RC_DEVICE_BUSY
-                    if (!res.ok && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                    // Skip recursive busy storms for 0xD108 (AF Mode) which EOS RP locks via lens AF/MF switch / Movie mode.
+                    if (!isModeLockedAfProp && !res.ok && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
                         controller.recoverFromBusy()
-                        res = controller.setPropertyDetailed(propCode, value)
+                        res = controller.setPropertyDetailed(propCode, value, allowBusyRecovery = false)
                     }
                     if (res.ok) {
                         _uiState.update { it.copy(params = optimisticUpdate(it.params)) }
+                    } else if (isModeLockedAfProp && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                        showBanner("AF Mode locked — use the physical lens AF/MF switch or camera menu")
+                        controller.releaseFocusAndUnlock(releaseHalfPress = false)
                     } else {
                         val mode = _uiState.value.params.shootingModeLabel
+                        if (res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                            controller.releaseFocusAndUnlock(releaseHalfPress = false)
+                        }
                         showBanner(CanonEosConstants.describeWriteError(propCode, res.responseCode, mode))
                     }
                     controller.drainEventQueue(maxPages = 2)
@@ -1476,25 +1535,40 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (!_uiState.value.isConnected) return
         afJob?.cancel()
         afJob = viewModelScope.launch {
-            isAfBusy.set(true)
-            try {
-                // Brief yield so any in-flight EVF read releases the USB mutex cleanly
-                delay(30L)
-                // Map unflipped screen coordinates back into camera sensor space if monitor is mirrored
-                val flip = preferences.value.flipMode
-                val camNx = if (flip.scaleX < 0f) 1f - nx else nx
-                val camNy = if (flip.scaleY < 0f) 1f - ny else ny
-                val posOk = controller.setLiveViewAfPosition(camNx, camNy)
-                delay(50L)
-                val afOk = controller.doAutoFocus()
-                _uiState.update { it.copy(afConfirmed = afOk || posOk) }
-                if (!posOk && !afOk) {
-                    showBanner("Touch AF not accepted — check lens AF/MF switch or camera AF mode")
+            propertyWriteMutex.withLock {
+                isAfBusy.set(true)
+                try {
+                    // Brief yield so any in-flight EVF read releases the USB mutex cleanly
+                    delay(30L)
+                    // Map unflipped screen coordinates back into camera sensor space if monitor is mirrored
+                    val flip = preferences.value.flipMode
+                    val camNx = if (flip.scaleX < 0f) 1f - nx else nx
+                    val camNy = if (flip.scaleY < 0f) 1f - ny else ny
+                    val posOk = controller.setLiveViewAfPosition(camNx, camNy)
+                    val isManualFocus = _uiState.value.params.afModeCode == 0x03
+                    val afOk = if (isManualFocus) {
+                        posOk
+                    } else {
+                        delay(100L)
+                        controller.doAutoFocus()
+                    }
+                    if (afOk && !isManualFocus) {
+                        // Brief settle so focus lock registers before cancelling active Touch-AF lock
+                        delay(160L)
+                    }
+                    _uiState.update { it.copy(afConfirmed = afOk || posOk) }
+                    if (!posOk && !afOk) {
+                        showBanner("Touch AF not accepted — check lens AF/MF switch or camera AF mode")
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } finally {
+                    // CRITICAL: Always cancel stuck Touch-AF/half-press lock and unlock camera body dials/buttons!
+                    withContext(NonCancellable) {
+                        controller.releaseFocusAndUnlock(releaseHalfPress = true)
+                    }
+                    isAfBusy.set(false)
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } finally {
-                isAfBusy.set(false)
             }
         }
     }
@@ -1600,12 +1674,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val next = !_uiState.value.isHalfPressed
         _uiState.update { it.copy(isHalfPressed = next, afConfirmed = if (next) null else it.afConfirmed) }
         viewModelScope.launch {
-            isAfBusy.set(true)
-            try {
-                val ok = controller.halfPressShutter(next)
-                if (next) _uiState.update { it.copy(afConfirmed = ok) }
-            } finally {
-                isAfBusy.set(false)
+            propertyWriteMutex.withLock {
+                isAfBusy.set(true)
+                try {
+                    val ok = controller.halfPressShutter(next)
+                    if (next) _uiState.update { it.copy(afConfirmed = ok) }
+                } finally {
+                    isAfBusy.set(false)
+                }
             }
         }
     }

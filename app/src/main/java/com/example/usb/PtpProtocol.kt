@@ -290,7 +290,8 @@ object PtpProtocol {
                         val value = buf.int
                         props.add(EosPropertyUpdate(propCode, value))
                         val valueLen = recordEnd - valueStart
-                        if (valueLen > 4 && propCode in setOf(
+                        if (valueLen >= 4 && propCode in setOf(
+                                CanonEosConstants.DPC_EOS_IMAGE_FORMAT,
                                 CanonEosConstants.DPC_EOS_MOV_SIZE,
                                 CanonEosConstants.DPC_EOS_MOVIE_PARAM,
                                 CanonEosConstants.DPC_EOS_MOVIE_PARAM2,

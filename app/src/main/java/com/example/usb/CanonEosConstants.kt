@@ -102,8 +102,8 @@ object CanonEosConstants {
     const val DPC_EOS_IMAGE_FORMAT = 0xD120
     const val DPC_EOS_EVF_OUTPUT_DEVICE = 0xD1B0
     const val DPC_EOS_EVF_MODE = 0xD1B1
-    const val DPC_EOS_EVF_COLOR_TEMP = 0xD1B2
     const val DPC_EOS_EVF_DOF_PREVIEW = 0xD1B2
+    const val DPC_EOS_EVF_COLOR_TEMP = 0xD1B6
     const val DPC_EOS_EVF_ZOOM = 0xD1B4
     const val DPC_EOS_EVF_AF_MODE = 0xD1BA
     const val DPC_EOS_RECORD_STATE = 0xD1B8
