@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import android.hardware.usb.UsbDevice
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -10,7 +11,7 @@ import com.example.cinema.AnamorphicDesqueeze
 import com.example.cinema.AndroidExternalCodec
 import com.example.cinema.AspectMatte
 import com.example.cinema.CinemaScopes
-import com.example.cinema.ExternalCameraInfo
+import com.example.cinema.GyroflowLogger
 import com.example.cinema.HdmiUvcCaptureService
 import com.example.cinema.ImageFlipMode
 import com.example.cinema.LutEngine
@@ -18,36 +19,55 @@ import com.example.cinema.ProxyMp4Recorder
 import com.example.cinema.ProxyRecordingConfig
 import com.example.cinema.ProxyVideoMath
 import com.example.cinema.ScopeMode
+import com.example.cinema.ScopeSize
+import com.example.cinema.UiScreenRecordService
 import com.example.cinema.VideoSourceMode
 import com.example.data.GridOverlayMode
 import com.example.data.MonitorPreferences
 import com.example.data.MonitorPreferencesRepository
 import com.example.model.ActiveDial
+import com.example.model.AppDestination
 import com.example.model.CameraGalleryItem
 import com.example.model.CameraParameters
 import com.example.model.CameraUiState
 import com.example.model.ConnectionStatus
 import com.example.model.GalleryFilter
+import com.example.model.GallerySource
+import com.example.model.LocalMediaItem
 import com.example.model.LogEntry
+import com.example.model.MediaKind
+import com.example.model.QuickSettingsTab
 import com.example.usb.CanonCameraController
+import com.example.usb.CanonCameraProfiles
 import com.example.usb.CanonEosConstants
+import com.example.usb.CanonRuntimeCapabilities
 import com.example.usb.CanonUsbTransport
 import com.example.usb.DetectedUsbDevice
+import com.example.usb.EosRpCapabilities
+import com.example.usb.EosRpDialMode
+import com.example.usb.EosRpDialTracker
 import com.example.usb.FrameAnalyzer
 import com.example.usb.MediaStoreSaver
+import com.example.usb.PtpProtocol
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
@@ -68,10 +88,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val transport = CanonUsbTransport(application) { message -> appendLog(message) }
     private val controller = CanonCameraController(transport) { message -> appendLog(message) }
     private val proxyRecorder = ProxyMp4Recorder(application) { message -> appendLog(message) }
-    private val hdmiService = HdmiUvcCaptureService(application) { message -> appendLog(message) }
-    private val isHdmiFrameBusy = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var hdmiAnalysisTick = 0
-    private var hdmiTimerJob: Job? = null
+    private val gyroLogger = GyroflowLogger(application) { message -> appendLog(message) }
+    private val hdmiCapture = HdmiUvcCaptureService(application) { message -> appendLog(message) }
+    private val dialTracker = EosRpDialTracker()
+    private val dialMapLoaded = AtomicBoolean(false)
+    @Volatile
+    private var lastCameraRecordState: Int = -1
+    @Volatile
+    private var lastDialWheelMode: EosRpDialMode? = null
+    @Volatile
+    private var lastMovieParamDump: String? = null
+    @Volatile
+    private var pendingHdmiStart: Boolean = false
+
+    private val isAfBusy = AtomicBoolean(false)
+    private val isShutterBusy = AtomicBoolean(false)
+    private val isGalleryBusy = AtomicBoolean(false)
+    private val isPropertyBusy = AtomicBoolean(false)
+    private val propertyWriteMutex = Mutex()
+    @Volatile
+    private var activeDestination: AppDestination = AppDestination.MONITOR
+    @Volatile
+    private var hwZoomSupportedForMode: Boolean? = null
+    @Volatile
+    private var liveIntensityOverride: Float? = null
 
     private var liveViewJob: Job? = null
     private var eventPollJob: Job? = null
@@ -80,6 +120,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var thumbnailJob: Job? = null
     private var recordingTimerJob: Job? = null
     private var proxyTimerJob: Job? = null
+    private var gyroTimerJob: Job? = null
+    private var hdmiTimerJob: Job? = null
+    private var hdmiFrameJob: Job? = null
+    private var afJob: Job? = null
+    private var reprocessJob: Job? = null
 
     init {
         transport.register(
@@ -90,28 +135,31 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             connectionStatus = ConnectionStatus.Error("USB permission denied by Android."),
-                            statusBanner = "USB permission required to control Canon EOS RP",
+                            statusBanner = "USB permission required to control Canon camera",
                         )
                     }
                 }
             },
             onDetached = {
                 stopSessionLoops()
-                val keepHdmi = preferences.value.videoSourceMode == VideoSourceMode.HDMI_CAPTURE && hdmiService.isPreviewing
                 _uiState.update {
                     it.copy(
                         connectionStatus = ConnectionStatus.Disconnected,
-                        liveViewActive = if (keepHdmi) it.liveViewActive else false,
-                        liveViewBitmap = if (keepHdmi) it.liveViewBitmap else null,
-                        displayBitmap = if (keepHdmi) it.displayBitmap else null,
-                        overlayMaskBitmap = if (keepHdmi) it.overlayMaskBitmap else null,
-                        scopeBitmap = if (keepHdmi) it.scopeBitmap else null,
-                        liveViewFps = if (keepHdmi) it.liveViewFps else 0f,
+                        liveViewActive = false,
+                        liveViewBitmap = null,
+                        displayBitmap = null,
+                        overlayMaskBitmap = null,
+                        scopeBitmap = null,
+                        liveViewFps = 0f,
+                        liveViewZoom = 1,
+                        hardwareZoomActive = false,
+                        previewPanX = 0f,
+                        previewPanY = 0f,
                         isRecordingVideo = false,
                         recordingElapsedSec = 0,
                         isHalfPressed = false,
                         activeDial = ActiveDial.NONE,
-                        statusBanner = if (keepHdmi) "USB-C detached (HDMI capture active)" else "Camera disconnected from USB-C",
+                        statusBanner = "Camera disconnected from USB-C",
                     )
                 }
             },
@@ -121,31 +169,119 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(detectedDevices = devices) }
             }
         }
+        // Reprocess the current displayed frame instantaneously whenever any look/scope/overlay changes
         viewModelScope.launch {
-            hdmiService.status.collect { st ->
+            preferences
+                .map { p ->
+                    listOf(
+                        p.selectedLutId,
+                        p.lutIntensity,
+                        p.lutSplitCompare,
+                        p.showFalseColor,
+                        p.showBlueOnly,
+                        p.showFocusPeaking,
+                        p.showZebra,
+                        p.zebraIreThreshold,
+                        p.scopeMode,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect {
+                    reprocessCurrentFrame()
+                }
+        }
+        viewModelScope.launch {
+            preferences
+                .map { it.dialCodeMapEncoded to it.dialCodeMapsEncoded }
+                .distinctUntilChanged()
+                .collect { (legacyEncoded, byModelEncoded) ->
+                    if (dialMapLoaded.compareAndSet(false, true)) {
+                        val activeId = _uiState.value.activeProfile.id
+                        val byModel = MonitorPreferencesRepository.decodeDialMaps(byModelEncoded)
+                        val seed = byModel[activeId] ?: if (activeId == "eos_rp") legacyEncoded else ""
+                        if (seed.isNotBlank()) {
+                            dialTracker.loadPersistedMap(seed)
+                            appendLog("Loaded ${dialTracker.learnedCodesSnapshot().size} learned dial code(s)")
+                        }
+                    }
+                }
+        }
+        viewModelScope.launch {
+            var lastTick = 0
+            var wasRecording = false
+            UiScreenRecordService.state.collect { svc ->
+                val justStopped = wasRecording && !svc.isRecording
+                wasRecording = svc.isRecording
+                _uiState.update { st ->
+                    val feedActive = proxyRecorder.isRecording
+                    st.copy(
+                        isRecordingUiProxy = svc.isRecording,
+                        isRecordingProxy = svc.isRecording || feedActive,
+                        proxyElapsedSec = if (svc.isRecording) svc.elapsedSec else if (feedActive) st.proxyElapsedSec else 0,
+                        proxyActualFps = if (svc.isRecording) ProxyVideoMath.TARGET_CFR_FPS.toFloat() else st.proxyActualFps,
+                        lastProxyRecording = svc.lastResult ?: st.lastProxyRecording,
+                    )
+                }
+                if (justStopped && gyroLogger.isLogging && !_uiState.value.isRecordingVideo && !proxyRecorder.isRecording) {
+                    stopGyroLogging(announce = true)
+                }
+                if (svc.resultTick > lastTick) {
+                    lastTick = svc.resultTick
+                    val saved = svc.lastResult
+                    val err = svc.lastError
+                    if (err != null) {
+                        appendLog("UI recording: $err")
+                        showBanner(err)
+                    } else if (saved != null) {
+                        appendLog("Saved full-UI tutorial MP4: ${saved.filename} (${saved.width}x${saved.height}, ${saved.sizeLabel})")
+                        loadLocalMedia()
+                        showBanner("Saved tutorial: ${saved.filename} (${saved.durationSec}s • ${saved.sizeLabel})")
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            hdmiCapture.status.collect { st ->
                 _uiState.update { ui ->
                     ui.copy(
-                        hdmiCaptureActive = st.isPreviewing,
-                        hdmiRecordingActive = st.isRecording,
-                        hdmiError = st.lastError,
+                        hdmiPreviewActive = st.isPreviewing,
+                        isRecordingHdmi = st.isRecording,
+                        hdmiFps = st.previewFps,
+                        hdmiWidth = st.width,
+                        hdmiHeight = st.height,
                     )
                 }
             }
         }
+        _uiState.update { it.copy(gyroSensorAvailable = gyroLogger.hasGyroSensor) }
         reloadAvailableLuts()
-        scanHdmiDevices()
-        appendLog("RP Tether USB Host initialized (Canon EOS RP VID 0x04A9 / PID 0x32DA)")
+        appendLog(
+            "USB Host initialized (${CanonCameraProfiles.ALL_PROFILES.size} Canon EOS profiles + live PTP detection) • " +
+                "Phone IMU gyro=${if (gyroLogger.hasGyroSensor) "ready" else "missing"}"
+        )
+    }
+
+    fun setActiveDestination(destination: AppDestination) {
+        activeDestination = destination
+        val p = preferences.value
+        if (destination == AppDestination.MONITOR && _uiState.value.isConnected && _uiState.value.liveViewActive &&
+            !p.usbControlOnlyMode && p.videoSourceMode != VideoSourceMode.HDMI_CAPTURE
+        ) {
+            if (liveViewJob?.isActive != true) {
+                startLiveViewLoop()
+            }
+        }
     }
 
     override fun onCleared() {
         stopSessionLoops()
         hdmiTimerJob?.cancel()
-        hdmiService.release()
+        hdmiFrameJob?.cancel()
+        hdmiCapture.release()
         intervalometerJob?.cancel()
-        viewModelScope.launch {
-            controller.closeEosSession()
-            transport.close()
-        }
+        afJob?.cancel()
+        reprocessJob?.cancel()
+        transport.close()
         transport.unregister()
         super.onCleared()
     }
@@ -153,11 +289,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun scanUsbBus() {
         val found = transport.refreshDevices()
         appendLog("Scanned USB-C bus: ${found.size} device(s) detected")
-        val canon = found.firstOrNull { it.isEosRp } ?: found.firstOrNull { it.isCanon }
+        val canon = found.firstOrNull { it.isKnownCanonModel }
+            ?: found.firstOrNull { it.isCanon }
+            ?: found.firstOrNull { it.isPtpCompatible }
         if (canon != null) {
-            showBanner("Detected ${canon.productName} (${canon.vidHex}:${canon.pidHex})")
+            showBanner("Detected ${canon.detectedProfile.shortBadge} (${canon.vidHex}:${canon.pidHex})")
         } else if (found.isEmpty()) {
-            showBanner("No USB-C camera detected — check cable & camera power")
+            showBanner("No USB camera detected — check cable & camera power")
         }
     }
 
@@ -180,11 +318,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun connectFirstCompatible() {
         val devices = transport.refreshDevices()
-        val target = devices.firstOrNull { it.isEosRp }
+        val target = devices.firstOrNull { it.isKnownCanonModel }
             ?: devices.firstOrNull { it.isCanon }
             ?: devices.firstOrNull { it.isPtpCompatible }
         if (target == null) {
-            showBanner("No PTP camera found on USB-C bus")
+            showBanner("No PTP camera found on USB bus")
             return
         }
         connectDevice(target)
@@ -192,38 +330,91 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun connectToRawDevice(device: UsbDevice) {
         viewModelScope.launch {
-            val label = device.productName ?: "Canon EOS RP"
-            _uiState.update { it.copy(connectionStatus = ConnectionStatus.Connecting(label)) }
+            val usbProfile = CanonCameraProfiles.detectByUsb(
+                vendorId = device.vendorId,
+                productId = device.productId,
+                productName = device.productName,
+            )
+            val label = device.productName ?: usbProfile.displayName
+            _uiState.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.Connecting(label),
+                    activeProfile = usbProfile,
+                    runtimeCapabilities = CanonRuntimeCapabilities(usbProfile),
+                )
+            }
 
             val opened = transport.openDevice(device)
             if (!opened) {
-                _uiState.update {
-                    it.copy(connectionStatus = ConnectionStatus.Error("Unable to open PTP USB interface on $label."))
-                }
+                val msg = "Unable to open PTP USB interface on $label."
+                _uiState.update { it.copy(connectionStatus = ConnectionStatus.Error(msg)) }
+                showBanner(msg)
                 return@launch
             }
 
             val sessionResult = controller.openEosSession()
             sessionResult.onSuccess { info ->
+                val detectedProfile = CanonCameraProfiles.detect(
+                    vendorId = device.vendorId,
+                    productId = device.productId,
+                    usbProductName = device.productName,
+                    ptpModelName = info?.model,
+                )
+                val runtimeCaps = CanonCameraProfiles.refineWithDeviceInfo(detectedProfile, info)
+                controller.configureCapabilities(runtimeCaps)
+                dialTracker.setDialRing(detectedProfile.dialSequence)
+
+                // Load this camera model's learned 0xD105 dial code map (isolated per model)
+                val prefsNow = preferences.value
+                val mapsByModel = MonitorPreferencesRepository.decodeDialMaps(prefsNow.dialCodeMapsEncoded)
+                val savedMap = mapsByModel[detectedProfile.id]
+                    ?: if (detectedProfile.id == CanonCameraProfiles.EOS_RP.id) prefsNow.dialCodeMapEncoded else ""
+                dialTracker.loadPersistedMap(savedMap)
+                dialMapLoaded.set(true)
+
+                // Reset tracker to M anchor on connect
+                dialTracker.resetToManual(bindCurrentRawCode = false)
+
+                val displayModel = info?.model?.ifBlank { detectedProfile.displayName } ?: detectedProfile.displayName
                 _uiState.update {
                     it.copy(
                         connectionStatus = ConnectionStatus.Connected(
-                            model = info?.model?.ifBlank { label } ?: label,
+                            model = displayModel,
                             manufacturer = info?.manufacturer?.ifBlank { "Canon Inc." } ?: "Canon Inc.",
                             firmware = info?.deviceVersion?.ifBlank { "--" } ?: "--",
                             serialNumber = info?.serialNumber ?: "",
+                            profile = detectedProfile,
+                            runtimeCaps = runtimeCaps,
                         ),
-                        statusBanner = "Connected to ${info?.model ?: label}",
+                        activeProfile = detectedProfile,
+                        runtimeCapabilities = runtimeCaps,
+                        params = it.params.copy(
+                            dialMode = EosRpDialMode.M,
+                            dialDirectionCw = true,
+                            isMovieStandby = false,
+                        ),
+                        quickSettingsTab = QuickSettingsTab.PHOTO,
+                        statusBanner = "Auto-tuned for ${detectedProfile.shortBadge} • ${runtimeCaps.recommendedLiveViewFps}fps",
                     )
                 }
+                // Auto-optimize Live View FPS cap to the camera's recommended safe USB throughput
+                prefsRepo.setLiveViewFpsCap(runtimeCaps.recommendedLiveViewFps)
+                appendLog("Profile matched: ${detectedProfile.displayName} (${detectedProfile.family.label}) • ${runtimeCaps.optimizationSummary}")
+                if (detectedProfile.limitationNote.isNotBlank()) {
+                    appendLog("Model notes: ${detectedProfile.limitationNote}")
+                }
+                if (savedMap.isNotBlank()) {
+                    appendLog("Loaded ${dialTracker.learnedCodesSnapshot().size} learned dial code(s) for ${detectedProfile.shortBadge}")
+                }
+                hwZoomSupportedForMode = null
+                // Immediately apply initial property dump & available ranges buffered during session open
+                controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
                 startEventPolling()
-                val hdmiControlOnly = preferences.value.videoSourceMode == VideoSourceMode.HDMI_CAPTURE &&
-                    preferences.value.usbControlOnlyMode
-                if (hdmiControlOnly) {
-                    appendLog("USB-C connected in Control-Only mode (USB EVF paused for clean HDMI)")
-                    showBanner("USB-C Control-Only active")
-                } else {
+                val p = preferences.value
+                if (!p.usbControlOnlyMode && p.videoSourceMode != VideoSourceMode.HDMI_CAPTURE) {
                     setLiveView(true)
+                } else {
+                    appendLog("USB-C Control-Only / HDMI mode active — USB Live View polling paused")
                 }
             }.onFailure { err ->
                 transport.close()
@@ -239,32 +430,38 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             stopSessionLoops()
             controller.closeEosSession()
             transport.close()
-            val keepHdmi = preferences.value.videoSourceMode == VideoSourceMode.HDMI_CAPTURE && hdmiService.isPreviewing
             _uiState.update {
                 it.copy(
                     connectionStatus = ConnectionStatus.Disconnected,
-                    liveViewActive = if (keepHdmi) it.liveViewActive else false,
-                    liveViewBitmap = if (keepHdmi) it.liveViewBitmap else null,
-                    displayBitmap = if (keepHdmi) it.displayBitmap else null,
-                    overlayMaskBitmap = if (keepHdmi) it.overlayMaskBitmap else null,
-                    scopeBitmap = if (keepHdmi) it.scopeBitmap else null,
-                    liveViewFps = if (keepHdmi) it.liveViewFps else 0f,
+                    liveViewActive = false,
+                    liveViewBitmap = null,
+                    displayBitmap = null,
+                    overlayMaskBitmap = null,
+                    scopeBitmap = null,
+                    liveViewFps = 0f,
+                    liveViewZoom = 1,
+                    hardwareZoomActive = false,
+                    previewPanX = 0f,
+                    previewPanY = 0f,
                     isRecordingVideo = false,
                     recordingElapsedSec = 0,
                     activeDial = ActiveDial.NONE,
-                    statusBanner = if (keepHdmi) "USB-C disconnected (HDMI still active)" else "Disconnected safely",
+                    statusBanner = "Disconnected safely",
                 )
             }
         }
     }
 
     fun toggleLiveView() {
-        if (preferences.value.videoSourceMode == VideoSourceMode.HDMI_CAPTURE) {
-            toggleHdmiPreview()
-            return
-        }
         if (!_uiState.value.isConnected) return
         setLiveView(!_uiState.value.liveViewActive)
+    }
+
+    fun restartLiveView() {
+        if (!_uiState.value.isConnected) return
+        _uiState.update { it.copy(liveViewActive = true) }
+        appendLog("Restarting Live View stream...")
+        startLiveViewLoop()
     }
 
     private fun setLiveView(enable: Boolean) {
@@ -285,115 +482,212 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private suspend fun processFrame(
+        baseFrame: android.graphics.Bitmap,
+        prefs: MonitorPreferences,
+        includeAnalysis: Boolean,
+    ): ProcessedFrame {
+        val lutMaxSide = 480
+        val effectiveIntensity = liveIntensityOverride ?: prefs.lutIntensity
+        val gradedFrame = when {
+            prefs.showFalseColor -> CinemaScopes.renderFalseColor(baseFrame)
+            prefs.showBlueOnly -> CinemaScopes.renderBlueOnly(baseFrame)
+            prefs.selectedLutId != LutEngine.LUT_NONE_ID -> {
+                val cube = LutEngine.resolveLut(getApplication(), prefs.selectedLutId)
+                if (cube != null) {
+                    LutEngine.applyLut(
+                        source = baseFrame,
+                        lut = cube,
+                        intensity = effectiveIntensity,
+                        splitCompare = prefs.lutSplitCompare,
+                        splitPosition = _uiState.value.lutSplitPosition,
+                        maxSide = lutMaxSide,
+                    )
+                } else {
+                    baseFrame
+                }
+            }
+            else -> baseFrame
+        }
+
+        val hist = if (prefs.scopeMode == ScopeMode.HISTOGRAM && includeAnalysis) {
+            FrameAnalyzer.analyze(baseFrame)
+        } else {
+            _uiState.value.histogram
+        }
+        val scopeBmp = when {
+            prefs.scopeMode == ScopeMode.NONE || prefs.scopeMode == ScopeMode.HISTOGRAM -> null
+            includeAnalysis -> when (prefs.scopeMode) {
+                ScopeMode.WAVEFORM -> CinemaScopes.renderWaveform(baseFrame)
+                ScopeMode.PARADE -> CinemaScopes.renderParade(baseFrame)
+                ScopeMode.VECTORSCOPE -> CinemaScopes.renderVectorscope(baseFrame)
+                ScopeMode.NONE, ScopeMode.HISTOGRAM -> null
+            }
+            else -> _uiState.value.scopeBitmap
+        }
+
+        val overlay = when {
+            (!prefs.showFocusPeaking && !prefs.showZebra) || prefs.showFalseColor -> null
+            includeAnalysis -> FrameAnalyzer.buildOverlayMask(
+                source = baseFrame,
+                focusPeaking = prefs.showFocusPeaking,
+                zebra = prefs.showZebra,
+                zebraIreThreshold = prefs.zebraIreThreshold,
+            )
+            else -> _uiState.value.overlayMaskBitmap
+        }
+
+        return ProcessedFrame(gradedFrame, overlay, scopeBmp, hist)
+    }
+
+    private data class ProcessedFrame(
+        val displayBitmap: android.graphics.Bitmap,
+        val overlayMask: android.graphics.Bitmap?,
+        val scopeBitmap: android.graphics.Bitmap?,
+        val histogram: com.example.usb.HistogramData,
+    )
+
+    private fun reprocessCurrentFrame() {
+        val base = _uiState.value.liveViewBitmap ?: return
+        if (base.isRecycled) return
+        reprocessJob?.cancel()
+        reprocessJob = viewModelScope.launch {
+            try {
+                val processed = processFrame(base, preferences.value, includeAnalysis = true)
+                _uiState.update { state ->
+                    // Avoid overwriting a newer frame if base already changed while computing
+                    if (state.liveViewBitmap === base) {
+                        state.copy(
+                            displayBitmap = processed.displayBitmap,
+                            overlayMaskBitmap = processed.overlayMask,
+                            scopeBitmap = processed.scopeBitmap,
+                            histogram = processed.histogram,
+                        )
+                    } else {
+                        state
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun startLiveViewLoop() {
         liveViewJob?.cancel()
         liveViewJob = viewModelScope.launch {
             controller.setLiveViewEnabled(true)
             var frameCount = 0
             var windowStart = System.currentTimeMillis()
+            var lastFrameMs = System.currentTimeMillis()
             var analysisTick = 0
+            var consecutiveErrors = 0
 
             while (isActive && _uiState.value.isConnected && _uiState.value.liveViewActive) {
-                val loopStart = System.currentTimeMillis()
-                val packet = controller.fetchLiveViewFrame()
-                if (packet != null) {
-                    frameCount++
-                    analysisTick++
-                    val elapsed = packet.timestampMs - windowStart
-                    val fps = if (elapsed >= 1000L) {
-                        val computed = (frameCount * 1000f) / elapsed
-                        frameCount = 0
-                        windowStart = packet.timestampMs
-                        computed
-                    } else {
-                        _uiState.value.liveViewFps
-                    }
+                // Yield the USB bus cleanly while Gallery, AF, Shutter, or Property Write holds priority
+                if (activeDestination == AppDestination.GALLERY || isAfBusy.get() || isShutterBusy.get() || isGalleryBusy.get() || isPropertyBusy.get()) {
+                    delay(65L)
+                    lastFrameMs = System.currentTimeMillis()
+                    continue
+                }
 
-                    val prefs = preferences.value
-                    val baseFrame = packet.bitmap
-                    val gradedFrame = when {
-                        prefs.showFalseColor -> CinemaScopes.renderFalseColor(baseFrame)
-                        prefs.showBlueOnly -> CinemaScopes.renderBlueOnly(baseFrame)
-                        prefs.selectedLutId != LutEngine.LUT_NONE_ID -> {
-                            val cube = LutEngine.resolveLut(getApplication(), prefs.selectedLutId)
-                            if (cube != null) {
-                                LutEngine.applyLut(
-                                    source = baseFrame,
-                                    lut = cube,
-                                    intensity = prefs.lutIntensity,
-                                    splitCompare = prefs.lutSplitCompare,
-                                    splitPosition = _uiState.value.lutSplitPosition,
-                                )
+                val loopStart = System.currentTimeMillis()
+                try {
+                    when (val result = controller.fetchLiveViewFrame()) {
+                        is CanonCameraController.LiveViewResult.Frame -> {
+                            consecutiveErrors = 0
+                            val packet = result.packet
+                            lastFrameMs = packet.timestampMs
+                            frameCount++
+                            analysisTick++
+                            val elapsed = packet.timestampMs - windowStart
+                            val fps = if (elapsed >= 1000L) {
+                                val computed = (frameCount * 1000f) / elapsed
+                                frameCount = 0
+                                windowStart = packet.timestampMs
+                                computed
                             } else {
-                                baseFrame
+                                _uiState.value.liveViewFps
+                            }
+
+                            val prefs = preferences.value
+                            val baseFrame = packet.bitmap
+                            val proxyActive = proxyRecorder.isRecording
+                            // While recording proxy, throttle software analysis so CPU stays focused on 24fps CFR
+                            val runAnalysis = if (proxyActive) {
+                                (analysisTick % 4 == 0)
+                            } else {
+                                (analysisTick % 2 == 0) || _uiState.value.displayBitmap == null
+                            }
+                            val processed = processFrame(
+                                baseFrame = baseFrame,
+                                prefs = prefs,
+                                includeAnalysis = runAnalysis,
+                            )
+
+                            // Lock-free frame handoff to dedicated 24fps CFR proxy pacer loop
+                            // Never bake False Color / Blue-Only calibration overlays into proxy MP4
+                            if (proxyActive) {
+                                val frameForProxy = if (prefs.proxyBakeLut && !prefs.showFalseColor && !prefs.showBlueOnly) {
+                                    processed.displayBitmap
+                                } else {
+                                    baseFrame
+                                }
+                                proxyRecorder.submitFrame(
+                                    bitmap = frameForProxy,
+                                    flipScaleX = prefs.flipMode.scaleX,
+                                    flipScaleY = prefs.flipMode.scaleY,
+                                )
+                            }
+
+                            _uiState.update {
+                                it.copy(
+                                    liveViewBitmap = baseFrame,
+                                    displayBitmap = processed.displayBitmap,
+                                    overlayMaskBitmap = processed.overlayMask,
+                                    scopeBitmap = processed.scopeBitmap,
+                                    histogram = processed.histogram,
+                                    proxyFrameCount = if (proxyActive) proxyRecorder.currentFrameCount else it.proxyFrameCount,
+                                    proxyActualFps = if (proxyActive) proxyRecorder.currentFps else it.proxyActualFps,
+                                    liveViewFps = fps,
+                                    liveViewFrameSizeKb = packet.jpegSizeBytes / 1024,
+                                )
                             }
                         }
-                        else -> baseFrame
-                    }
-
-                    val hist = if (prefs.scopeMode == ScopeMode.HISTOGRAM && analysisTick % 2 == 0) {
-                        FrameAnalyzer.analyze(baseFrame)
-                    } else {
-                        _uiState.value.histogram
-                    }
-                    val scopeBmp = if (prefs.scopeMode != ScopeMode.NONE && prefs.scopeMode != ScopeMode.HISTOGRAM && analysisTick % 2 == 0) {
-                        when (prefs.scopeMode) {
-                            ScopeMode.WAVEFORM -> CinemaScopes.renderWaveform(baseFrame)
-                            ScopeMode.PARADE -> CinemaScopes.renderParade(baseFrame)
-                            ScopeMode.VECTORSCOPE -> CinemaScopes.renderVectorscope(baseFrame)
-                            else -> null
+                        CanonCameraController.LiveViewResult.Busy -> {
+                            delay(45L)
                         }
-                    } else if (prefs.scopeMode == ScopeMode.NONE || prefs.scopeMode == ScopeMode.HISTOGRAM) {
-                        null
-                    } else {
-                        _uiState.value.scopeBitmap
-                    }
-
-                    val overlay = if ((prefs.showFocusPeaking || prefs.showZebra) && !prefs.showFalseColor && analysisTick % 2 == 0) {
-                        FrameAnalyzer.buildOverlayMask(
-                            source = baseFrame,
-                            focusPeaking = prefs.showFocusPeaking,
-                            zebra = prefs.showZebra,
-                            zebraIreThreshold = prefs.zebraIreThreshold,
-                        )
-                    } else if ((!prefs.showFocusPeaking && !prefs.showZebra) || prefs.showFalseColor) {
-                        null
-                    } else {
-                        _uiState.value.overlayMaskBitmap
-                    }
-
-                    // Feed live frame into hardware H.264 proxy recorder if active
-                    // Never bake False Color / Blue-Only calibration overlays into proxy MP4
-                    var proxyFrames = _uiState.value.proxyFrameCount
-                    if (proxyRecorder.isRecording) {
-                        val frameForProxy = if (prefs.proxyBakeLut && !prefs.showFalseColor && !prefs.showBlueOnly) {
-                            gradedFrame
-                        } else {
-                            baseFrame
+                        CanonCameraController.LiveViewResult.NotReady -> {
+                            delay(70L)
                         }
-                        proxyFrames = proxyRecorder.encodeFrame(
-                            bitmap = frameForProxy,
-                            flipScaleX = prefs.flipMode.scaleX,
-                            flipScaleY = prefs.flipMode.scaleY,
-                        )
+                        is CanonCameraController.LiveViewResult.Error -> {
+                            consecutiveErrors++
+                            delay(100L)
+                        }
                     }
 
-                    _uiState.update {
-                        it.copy(
-                            liveViewBitmap = baseFrame,
-                            displayBitmap = gradedFrame,
-                            overlayMaskBitmap = overlay,
-                            scopeBitmap = scopeBmp,
-                            histogram = hist,
-                            proxyFrameCount = proxyFrames,
-                            liveViewFps = fps,
-                            liveViewFrameSizeKb = packet.jpegSizeBytes / 1024,
-                        )
+                    // Watchdog: auto-recover stalled EOS EVF stream without freezing UI
+                    val stalledMs = System.currentTimeMillis() - lastFrameMs
+                    if (consecutiveErrors >= 6 || stalledMs > 2800L) {
+                        appendLog("Live View stalled (${stalledMs}ms) — recovering EVF stream")
+                        consecutiveErrors = 0
+                        lastFrameMs = System.currentTimeMillis()
+                        controller.setLiveViewEnabled(true)
+                        delay(120L)
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    consecutiveErrors++
+                    appendLog("Live View frame warning: ${e.message ?: "decode error"}")
+                    delay(120L)
                 }
+
                 val targetDelayMs = (1000L / preferences.value.liveViewFpsCap.coerceIn(10, 30))
                 val spent = System.currentTimeMillis() - loopStart
-                delay((targetDelayMs - spent).coerceAtLeast(16L))
+                val remainingMs = targetDelayMs - spent
+                delay(remainingMs.coerceAtLeast(12L))
             }
         }
     }
@@ -403,70 +697,451 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         eventPollJob = viewModelScope.launch {
             var keepAliveTick = 0
             while (isActive && _uiState.value.isConnected) {
-                val batch = controller.pollEvents()
-                if (batch != null) {
-                    applyEventBatch(batch)
-                    if (batch.addedObjects.isNotEmpty() && preferences.value.autoSaveCaptures) {
-                        batch.addedObjects
-                            .filter { it.objectFormat == CanonEosConstants.OF_EXIF_JPEG }
-                            .forEach { added ->
-                                val bytes = controller.fetchFullObject(added.handle)
-                                if (bytes != null) {
-                                    val savedUri = MediaStoreSaver.saveJpeg(
-                                        getApplication(),
-                                        bytes,
-                                        added.filename,
-                                    )
-                                    controller.acknowledgeTransfer(added.handle)
-                                    if (savedUri != null) {
-                                        showBanner("Saved ${added.filename} to Pictures/RP Tether")
-                                        appendLog("Auto-saved ${added.filename}")
+                if (isAfBusy.get() || isShutterBusy.get() || isGalleryBusy.get() || isPropertyBusy.get()) {
+                    delay(200L)
+                    continue
+                }
+                try {
+                    controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                    val batch = controller.pollEvents()
+                    if (batch != null) {
+                        applyEventBatch(batch)
+                        val addedList = batch.addedObjects
+                        // Drain any follow-up event pages promptly so Canon's queue never backs up into DeviceBusy
+                        if (batch.propertyUpdates.isNotEmpty() || batch.availableValues.isNotEmpty()) {
+                            controller.drainEventQueue(maxPages = 2)
+                            controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                        }
+                        if (addedList.isNotEmpty() && preferences.value.autoSaveCaptures && !isShutterBusy.get()) {
+                            addedList
+                                .filter { it.objectFormat == CanonEosConstants.OF_EXIF_JPEG }
+                                .forEach { added ->
+                                    val bytes = controller.fetchFullObject(added.handle)
+                                    if (bytes != null) {
+                                        val savedUri = MediaStoreSaver.saveJpeg(
+                                            getApplication(),
+                                            bytes,
+                                            added.filename,
+                                        )
+                                        controller.acknowledgeTransfer(added.handle)
+                                        if (savedUri != null) {
+                                            showBanner("Saved ${added.filename} to Pictures/RP Tether")
+                                            appendLog("Auto-saved ${added.filename}")
+                                        }
                                     }
                                 }
-                            }
+                        }
                     }
+                    keepAliveTick++
+                    if (keepAliveTick >= 15) {
+                        keepAliveTick = 0
+                        controller.keepAlive()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
                 }
-                keepAliveTick++
-                if (keepAliveTick >= 20) {
-                    keepAliveTick = 0
-                    controller.keepAlive()
-                }
-                delay(350L)
+                delay(450L)
             }
         }
     }
 
-    private fun applyEventBatch(batch: com.example.usb.PtpProtocol.EosEventBatch) {
-        _uiState.update { state ->
-            var p = state.params
-            for (u in batch.propertyUpdates) {
-                p = when (u.propertyCode) {
-                    CanonEosConstants.DPC_EOS_APERTURE -> p.copy(apertureCode = u.value)
-                    CanonEosConstants.DPC_EOS_SHUTTER_SPEED -> p.copy(shutterCode = u.value)
-                    CanonEosConstants.DPC_EOS_ISO -> p.copy(isoCode = u.value)
-                    CanonEosConstants.DPC_EOS_EXPOSURE_COMP -> p.copy(evCode = u.value)
-                    CanonEosConstants.DPC_EOS_WHITE_BALANCE -> p.copy(whiteBalanceCode = u.value)
-                    CanonEosConstants.DPC_EOS_DRIVE_MODE -> p.copy(driveModeCode = u.value)
-                    CanonEosConstants.DPC_EOS_METERING_MODE -> p.copy(meteringModeCode = u.value)
-                    CanonEosConstants.DPC_EOS_AF_MODE -> p.copy(afModeCode = u.value)
-                    CanonEosConstants.DPC_EOS_SHOOTING_MODE -> p.copy(shootingModeCode = u.value)
-                    CanonEosConstants.DPC_EOS_BATTERY_LEVEL -> p.copy(batteryPercent = u.value.coerceIn(0, 100))
-                    CanonEosConstants.DPC_EOS_AVAILABLE_SHOTS -> p.copy(availableShots = u.value.coerceAtLeast(0))
-                    else -> p
+    private fun applyBatchToParams(current: CameraParameters, batch: PtpProtocol.EosEventBatch): CameraParameters {
+        var p = current
+        for (u in batch.propertyUpdates) {
+            p = when (u.propertyCode) {
+                CanonEosConstants.DPC_EOS_APERTURE -> p.copy(apertureCode = u.value)
+                CanonEosConstants.DPC_EOS_SHUTTER_SPEED -> p.copy(shutterCode = u.value)
+                CanonEosConstants.DPC_EOS_ISO -> p.copy(isoCode = u.value)
+                CanonEosConstants.DPC_EOS_EXPOSURE_COMP -> p.copy(evCode = u.value)
+                CanonEosConstants.DPC_EOS_WHITE_BALANCE -> p.copy(whiteBalanceCode = u.value)
+                CanonEosConstants.DPC_EOS_COLOR_TEMP,
+                CanonEosConstants.DPC_EOS_EVF_COLOR_TEMP -> p.copy(colorTempKelvin = u.value)
+                CanonEosConstants.DPC_EOS_WB_SHIFT_AB -> p.copy(wbShiftAb = u.value)
+                CanonEosConstants.DPC_EOS_WB_SHIFT_GM -> p.copy(wbShiftGm = u.value)
+                CanonEosConstants.DPC_EOS_PICTURE_STYLE -> p.copy(pictureStyleCode = u.value)
+                CanonEosConstants.DPC_EOS_COLOR_SPACE -> p.copy(colorSpaceCode = u.value)
+                CanonEosConstants.DPC_EOS_IMAGE_FORMAT -> p.copy(imageFormatCode = u.value)
+                CanonEosConstants.DPC_EOS_MOVIE_PARAM -> p.copy(movieParamCode = u.value)
+                CanonEosConstants.DPC_EOS_MOVIE_SOUND -> p.copy(movieSoundCode = u.value)
+                CanonEosConstants.DPC_EOS_ASPECT_RATIO -> p.copy(aspectRatioCode = u.value)
+                CanonEosConstants.DPC_EOS_HIGH_ISO_NR -> p.copy(highIsoNrCode = u.value)
+                CanonEosConstants.DPC_EOS_AUTO_POWER_OFF -> p.copy(autoPowerOffSec = u.value)
+                CanonEosConstants.DPC_EOS_EVF_DOF_PREVIEW -> p.copy(dofPreviewOn = u.value != 0)
+                CanonEosConstants.DPC_EOS_DRIVE_MODE -> p.copy(driveModeCode = u.value)
+                CanonEosConstants.DPC_EOS_METERING_MODE -> p.copy(meteringModeCode = u.value)
+                CanonEosConstants.DPC_EOS_AF_MODE -> p.copy(afModeCode = u.value)
+                CanonEosConstants.DPC_EOS_EVF_AF_MODE -> p.copy(evfAfModeCode = u.value)
+                CanonEosConstants.DPC_EOS_AE_MODE_DIAL -> {
+                    val dialFromCore = EosRpDialTracker.standardCoreMode(u.value)
+                    if (dialFromCore != null) {
+                        lastDialWheelMode = dialFromCore
+                        val beforeMap = dialTracker.exportPersistedMap()
+                        val result = dialTracker.onModeEvent(
+                            rawCode = u.value,
+                            isConfirmedMovie = dialFromCore.isVideo,
+                            isConfirmedBulb = dialFromCore == EosRpDialMode.B,
+                        )
+                        val afterMap = dialTracker.exportPersistedMap()
+                        if (afterMap != beforeMap) persistDialCodeMap(afterMap)
+                        appendLog(
+                            "Dial wheel -> ${result.currentMode.shortLabel} " +
+                                "(0xD138=0x${u.value.toString(16).uppercase()}, ${result.source})"
+                        )
+                        p.copy(
+                            shootingModeCode = u.value,
+                            dialMode = result.currentMode,
+                            dialDirectionCw = result.directionCw,
+                            lastModeRawCode = u.value,
+                            isMovieStandby = result.currentMode.isVideo,
+                        )
+                    } else {
+                        appendLog("Dial wheel raw 0xD138=0x${u.value.toString(16).uppercase()} (unlisted)")
+                        p
+                    }
                 }
+                CanonEosConstants.DPC_EOS_SHOOTING_MODE -> {
+                    // Keep C1/C2/C3 label when 0xD138 explicitly identified a custom dial slot
+                    val hasDialOverride = batch.propertyUpdates.any { it.propertyCode == CanonEosConstants.DPC_EOS_AE_MODE_DIAL }
+                    val wheel = lastDialWheelMode
+                    if (!hasDialOverride && wheel in setOf(EosRpDialMode.C1, EosRpDialMode.C2, EosRpDialMode.C3) &&
+                        !CanonEosConstants.isVideoShootingMode(u.value)
+                    ) {
+                        continue
+                    }
+                    val isMovieFromState = batch.propertyUpdates.any {
+                        it.propertyCode == CanonEosConstants.DPC_EOS_RECORD_STATE && (it.value == 3 || it.value == 4)
+                    }
+                    val batchMovieAvail = batch.availableValues[CanonEosConstants.DPC_EOS_MOVIE_PARAM]
+                    val batchDriveAvail = batch.availableValues[CanonEosConstants.DPC_EOS_DRIVE_MODE]
+                    val batchImgAvail = batch.availableValues[CanonEosConstants.DPC_EOS_IMAGE_FORMAT]
+                    val isMovieByBatchAvail = batchMovieAvail != null && batchMovieAvail.isNotEmpty() &&
+                        (batchDriveAvail == null || batchDriveAvail.isEmpty()) &&
+                        (batchImgAvail == null || batchImgAvail.isEmpty())
+                    val isConfirmedMovie = isMovieFromState || isMovieByBatchAvail || CanonEosConstants.isVideoShootingMode(u.value)
+                    val isConfirmedBulb = batch.propertyUpdates.any {
+                        it.propertyCode == CanonEosConstants.DPC_EOS_SHUTTER_SPEED && it.value == 0x0C
+                    } || (batch.availableValues[CanonEosConstants.DPC_EOS_SHUTTER_SPEED] == listOf(0x0C))
+
+                    val beforeMap = dialTracker.exportPersistedMap()
+                    val result = dialTracker.onModeEvent(
+                        rawCode = u.value,
+                        isConfirmedMovie = isConfirmedMovie,
+                        isConfirmedBulb = isConfirmedBulb,
+                    )
+                    val afterMap = dialTracker.exportPersistedMap()
+                    if (afterMap != beforeMap) {
+                        persistDialCodeMap(afterMap)
+                    }
+                    val dirLabel = if (result.directionCw) "CW" else "CCW"
+                    appendLog(
+                        "Dial ${result.previousMode.shortLabel} -> ${result.currentMode.shortLabel} " +
+                            "($dirLabel, 0xD105=0x${u.value.toString(16).uppercase()}, ${result.source})"
+                    )
+                    p.copy(
+                        shootingModeCode = u.value,
+                        dialMode = result.currentMode,
+                        dialDirectionCw = result.directionCw,
+                        lastModeRawCode = u.value,
+                        isMovieStandby = result.currentMode.isVideo,
+                    )
+                }
+                CanonEosConstants.DPC_EOS_RECORD_STATE -> {
+                    // Canon EOS reports 0 = idle photo/stopped, 3 = movie standby, 4 = recording movie
+                    when (u.value) {
+                        3, 4 -> {
+                            val beforeMap = dialTracker.exportPersistedMap()
+                            val result = dialTracker.confirmMovieMode()
+                            val afterMap = dialTracker.exportPersistedMap()
+                            if (afterMap != beforeMap) persistDialCodeMap(afterMap)
+                            p.copy(
+                                dialMode = result.currentMode,
+                                dialDirectionCw = result.directionCw,
+                                isMovieStandby = true,
+                            )
+                        }
+                        else -> p
+                    }
+                }
+                CanonEosConstants.DPC_EOS_BATTERY_LEVEL -> p.copy(batteryPercent = u.value.coerceIn(0, 100))
+                CanonEosConstants.DPC_EOS_AVAILABLE_SHOTS -> p.copy(availableShots = u.value.coerceAtLeast(0))
+                else -> p
             }
-            batch.availableValues.forEach { (prop, list) ->
-                p = when (prop) {
-                    CanonEosConstants.DPC_EOS_APERTURE -> p.copy(availableApertures = list)
-                    CanonEosConstants.DPC_EOS_SHUTTER_SPEED -> p.copy(availableShutters = list)
-                    CanonEosConstants.DPC_EOS_ISO -> p.copy(availableIsos = list)
-                    else -> p
-                }
+        }
+        batch.availableValues.forEach { (prop, list) ->
+            p = when (prop) {
+                CanonEosConstants.DPC_EOS_APERTURE -> p.copy(availableApertures = list)
+                CanonEosConstants.DPC_EOS_SHUTTER_SPEED -> p.copy(availableShutters = list)
+                CanonEosConstants.DPC_EOS_ISO -> p.copy(availableIsos = list)
+                CanonEosConstants.DPC_EOS_PICTURE_STYLE -> p.copy(availablePictureStyles = list)
+                CanonEosConstants.DPC_EOS_IMAGE_FORMAT -> p.copy(availableImageFormats = list)
+                CanonEosConstants.DPC_EOS_MOVIE_PARAM -> p.copy(availableMovieParams = list)
+                CanonEosConstants.DPC_EOS_WHITE_BALANCE -> p.copy(availableWhiteBalances = list)
+                CanonEosConstants.DPC_EOS_DRIVE_MODE -> p.copy(availableDriveModes = list)
+                CanonEosConstants.DPC_EOS_METERING_MODE -> p.copy(availableMeteringModes = list)
+                CanonEosConstants.DPC_EOS_AF_MODE -> p.copy(availableAfModes = list)
+                CanonEosConstants.DPC_EOS_EVF_AF_MODE -> p.copy(availableEvfAfModes = list)
+                CanonEosConstants.DPC_EOS_ASPECT_RATIO -> p.copy(availableAspectRatios = list)
+                else -> p
+            }
+        }
+        // Heuristic safety net: if the camera advertises Movie params while clearing Photo Drive & Image Format lists,
+        // confirm Movie mode on the dial tracker even on EOS RP firmware variants using an unlisted shootingModeCode.
+        if (batch.availableValues.containsKey(CanonEosConstants.DPC_EOS_MOVIE_PARAM) ||
+            batch.availableValues.containsKey(CanonEosConstants.DPC_EOS_IMAGE_FORMAT)
+        ) {
+            if (p.availableMovieParams.isNotEmpty() && p.availableDriveModes.isEmpty() && p.availableImageFormats.isEmpty()) {
+                val beforeMap = dialTracker.exportPersistedMap()
+                val result = dialTracker.confirmMovieMode()
+                val afterMap = dialTracker.exportPersistedMap()
+                if (afterMap != beforeMap) persistDialCodeMap(afterMap)
+                p = p.copy(
+                    dialMode = result.currentMode,
+                    dialDirectionCw = result.directionCw,
+                    isMovieStandby = true,
+                )
+            } else if (p.availableImageFormats.isNotEmpty() && p.availableMovieParams.isEmpty() && !p.dialMode.isVideo) {
+                p = p.copy(isMovieStandby = false)
+            }
+        }
+        batch.rawPropDumps.forEach { (prop, hex) ->
+            val key = "${prop.toString(16)}:$hex"
+            if (key != lastMovieParamDump) {
+                lastMovieParamDump = key
+                appendLog("EOS movie prop 0x${prop.toString(16).uppercase()} raw=[$hex]")
+            }
+        }
+        return p
+    }
+
+    private fun persistDialCodeMap(encoded: String) {
+        val profileId = _uiState.value.activeProfile.id
+        viewModelScope.launch {
+            prefsRepo.setDialCodeMapForProfile(profileId, encoded)
+        }
+    }
+
+    private fun applyEventBatch(batch: PtpProtocol.EosEventBatch, allowModeRefresh: Boolean = true) {
+        val prevDial = _uiState.value.params.dialMode
+        val prevIsVideo = _uiState.value.params.isVideoMode
+        val updatedParams = applyBatchToParams(_uiState.value.params, batch)
+        val newIsVideo = updatedParams.isVideoMode
+        val modeChanged = updatedParams.dialMode != prevDial || newIsVideo != prevIsVideo
+
+        val recStateEvent = batch.propertyUpdates.lastOrNull { it.propertyCode == CanonEosConstants.DPC_EOS_RECORD_STATE }?.value
+        val wasRecordingVideo = _uiState.value.isRecordingVideo
+        val nextRecordingVideo = when (recStateEvent) {
+            4 -> true
+            0, 3 -> false
+            else -> wasRecordingVideo
+        }
+
+        _uiState.update { state ->
+            val nextTab = if (newIsVideo != prevIsVideo) {
+                if (newIsVideo) QuickSettingsTab.VIDEO else QuickSettingsTab.PHOTO
+            } else {
+                val allowed = QuickSettingsTab.tabsFor(newIsVideo)
+                if (state.quickSettingsTab in allowed) state.quickSettingsTab else allowed.first()
             }
             state.copy(
-                params = p,
+                params = updatedParams,
+                quickSettingsTab = nextTab,
                 afConfirmed = batch.afSuccess ?: state.afConfirmed,
+                isRecordingVideo = nextRecordingVideo,
+                recordingElapsedSec = if (nextRecordingVideo && !wasRecordingVideo) 0 else state.recordingElapsedSec,
             )
+        }
+
+        // Reflect physical camera AF confirmation in Protocol Log
+        batch.afSuccess?.let { locked ->
+            appendLog(if (locked) "Camera AF locked" else "Camera AF did not lock")
+        }
+
+        // Sync physical camera REC button press (0xD1B8: 4=start, 3/0=stop) with app recording & presets!
+        if (recStateEvent != null && recStateEvent != lastCameraRecordState) {
+            lastCameraRecordState = recStateEvent
+            if (recStateEvent == 4 && !wasRecordingVideo) {
+                startRecordingTimer()
+                val prefs = preferences.value
+                val wantProxy = prefs.proxyEnabled
+                val wantUiProxy = wantProxy && prefs.proxyIncludeUi
+                val wantGyro = prefs.gyroLogEnabled && gyroLogger.isSensorAvailable
+                if (wantUiProxy) {
+                    _uiState.update { it.copy(uiRecordPromptTick = it.uiRecordPromptTick + 1) }
+                    if (wantGyro && !gyroLogger.isLogging) startGyroLoggingInternal("CAM_REC")
+                    showBanner("Camera REC started — tutorial UI capture requested")
+                } else {
+                    viewModelScope.launch {
+                        val proxyOk = if (wantProxy && !proxyRecorder.isRecording) startProxyRecordingInternal() else false
+                        val gyroOk = if (wantGyro && !gyroLogger.isLogging) startGyroLoggingInternal("CAM_REC") else false
+                        val extras = listOfNotNull(
+                            if (proxyOk) "Proxy MP4" else null,
+                            if (gyroOk) "Gyro" else null,
+                        ).joinToString(" + ")
+                        val msg = if (extras.isNotEmpty()) "Camera REC + $extras started" else "Camera REC started"
+                        appendLog(msg)
+                        showBanner(msg)
+                    }
+                }
+            } else if ((recStateEvent == 3 || recStateEvent == 0) && wasRecordingVideo) {
+                stopRecordingTimer()
+                val uiRecActive = _uiState.value.isRecordingUiProxy || UiScreenRecordService.state.value.isRecording
+                if (uiRecActive) {
+                    UiScreenRecordService.stop(getApplication())
+                }
+                if (proxyRecorder.isRecording) {
+                    stopProxyRecording()
+                }
+                if (gyroLogger.isLogging) {
+                    stopGyroLogging(announce = true)
+                }
+                appendLog("Camera REC stopped")
+                showBanner("Camera REC stopped")
+            }
+        }
+
+        if (modeChanged) {
+            // Re-evaluate hardware EVF zoom capability whenever shooting mode changes
+            hwZoomSupportedForMode = null
+        }
+
+        if (modeChanged && allowModeRefresh && _uiState.value.isConnected) {
+            val newModeLabel = updatedParams.shootingModeLabel
+            val kindLabel = if (newIsVideo) "Video menu" else "Photo menu"
+            appendLog("Mode changed -> $newModeLabel ($kindLabel)")
+            showBanner("$newModeLabel • Switched to $kindLabel")
+            viewModelScope.launch {
+                propertyWriteMutex.withLock {
+                    isPropertyBusy.set(true)
+                    try {
+                        // Allow EOS RP firmware to settle after physical dial turn, then pull new valid ranges
+                        delay(200L)
+                        controller.unlockCameraUi()
+                        if (_uiState.value.liveViewActive) {
+                            controller.setLiveViewEnabled(true)
+                        }
+                        controller.drainEventQueue(maxPages = 3)
+                        controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                    } finally {
+                        isPropertyBusy.set(false)
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectDialMode(mode: EosRpDialMode) {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        val result = dialTracker.assignCurrentMode(mode)
+        persistDialCodeMap(dialTracker.exportPersistedMap())
+        val rawStr = if (result.rawCode >= 0) "0x${result.rawCode.toString(16).uppercase()}" else "--"
+        appendLog("Dial calibrated -> ${mode.shortLabel} (${mode.fullLabel}, 0xD105=$rawStr)")
+        _uiState.update { state ->
+            val targetTab = if (mode.isVideo) QuickSettingsTab.VIDEO else QuickSettingsTab.PHOTO
+            state.copy(
+                params = state.params.copy(
+                    dialMode = mode,
+                    dialDirectionCw = result.directionCw,
+                    isMovieStandby = mode.isVideo,
+                ),
+                quickSettingsTab = if (result.videoToggled) targetTab else {
+                    val allowed = QuickSettingsTab.tabsFor(mode.isVideo)
+                    if (state.quickSettingsTab in allowed) state.quickSettingsTab else targetTab
+                },
+            )
+        }
+        showBanner(
+            if (result.rawCode >= 0) "Saved $rawStr = ${mode.shortLabel} (${mode.fullLabel})"
+            else "Dial set to ${mode.shortLabel} (${mode.fullLabel})"
+        )
+    }
+
+    fun calibrateDialAsManual() {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        dialTracker.resetToManual(bindCurrentRawCode = true)
+        persistDialCodeMap(dialTracker.exportPersistedMap())
+        val rawHex = dialTracker.lastRawCode?.let { "0x${it.toString(16).uppercase()}" }
+        appendLog("Dial reset to Photo M${if (rawHex != null) " (0xD105=$rawHex)" else ""}")
+        _uiState.update {
+            it.copy(
+                params = it.params.copy(
+                    dialMode = EosRpDialMode.M,
+                    dialDirectionCw = true,
+                    isMovieStandby = false,
+                ),
+                quickSettingsTab = QuickSettingsTab.PHOTO,
+            )
+        }
+        showBanner("Dial anchored at Photo M")
+    }
+
+    fun toggleDialDirection() {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        val next = !dialTracker.directionCw
+        dialTracker.setDirectionCw(next)
+        _uiState.update {
+            it.copy(params = it.params.copy(dialDirectionCw = next))
+        }
+        showBanner(if (next) "Rotation tracking: Clockwise (M → B → C1)" else "Rotation tracking: Counter-clockwise (M → Av → Tv)")
+    }
+
+    fun switchCameraMode(toVideo: Boolean) {
+        val state = _uiState.value
+        val targetMode = if (toVideo) EosRpDialMode.MOVIE else EosRpDialMode.M
+        if (!state.isConnected) {
+            dialTracker.assignCurrentMode(targetMode)
+            _uiState.update {
+                it.copy(
+                    params = it.params.copy(
+                        shootingModeCode = if (toVideo) 0x14 else 0x03,
+                        dialMode = targetMode,
+                        isMovieStandby = toVideo,
+                    ),
+                    quickSettingsTab = if (toVideo) QuickSettingsTab.VIDEO else QuickSettingsTab.PHOTO,
+                )
+            }
+            return
+        }
+        val caps = state.runtimeCapabilities
+        val profile = state.activeProfile
+        if (caps.supportsRemoteMovieSwitch) {
+            viewModelScope.launch {
+                propertyWriteMutex.withLock {
+                    isPropertyBusy.set(true)
+                    try {
+                        val ok = controller.setMovieMode(toVideo)
+                        if (ok) {
+                            dialTracker.assignCurrentMode(targetMode)
+                            _uiState.update {
+                                it.copy(
+                                    params = it.params.copy(
+                                        dialMode = targetMode,
+                                        isMovieStandby = toVideo,
+                                    ),
+                                    quickSettingsTab = if (toVideo) QuickSettingsTab.VIDEO else QuickSettingsTab.PHOTO,
+                                )
+                            }
+                            showBanner("${profile.shortBadge}: Switched to ${if (toVideo) "Movie" else "Photo"} mode")
+                        } else {
+                            showBanner(if (toVideo) profile.movieDialHint else profile.photoDialHint)
+                        }
+                        controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                    } finally {
+                        isPropertyBusy.set(false)
+                    }
+                }
+            }
+        } else {
+            showBanner(if (toVideo) profile.movieDialHint else profile.photoDialHint)
         }
     }
 
@@ -493,12 +1168,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+        if (gyroLogger.isLogging) {
+            stopGyroLogging(announce = false)
+        }
     }
 
     fun selectDial(dial: ActiveDial) {
+        val isSettingsDial = dial == ActiveDial.SHUTTER ||
+            dial == ActiveDial.APERTURE ||
+            dial == ActiveDial.ISO ||
+            dial == ActiveDial.EV ||
+            dial == ActiveDial.WB ||
+            dial == ActiveDial.FOCUS ||
+            dial == ActiveDial.QUICK
+        if (_uiState.value.settingsLocked && isSettingsDial) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
         _uiState.update {
             it.copy(activeDial = if (it.activeDial == dial) ActiveDial.NONE else dial)
         }
+    }
+
+    fun selectQuickSettingsTab(tab: QuickSettingsTab) {
+        _uiState.update { it.copy(quickSettingsTab = tab) }
     }
 
     fun setAperture(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_APERTURE, code) { it.copy(apertureCode = code) }
@@ -506,42 +1199,251 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setIso(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_ISO, code) { it.copy(isoCode = code) }
     fun setExposureComp(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_EXPOSURE_COMP, code) { it.copy(evCode = code) }
     fun setWhiteBalance(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_WHITE_BALANCE, code) { it.copy(whiteBalanceCode = code) }
+    fun setColorTemp(kelvin: Int) {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        val caps = EosRpCapabilities.forParamsAndCaps(_uiState.value.params, _uiState.value.runtimeCapabilities)
+        if (!caps.colorTempKelvin.enabled) {
+            showBanner(caps.colorTempKelvin.lockReason ?: "Color temp locked on ${_uiState.value.activeProfileBadge}")
+            return
+        }
+        if (!_uiState.value.isConnected) {
+            showBanner("Connect your Canon camera via USB to adjust settings")
+            return
+        }
+        // Chain WB preset = Kelvin (0x09) followed by Color Temp inside one mutex lock
+        // so the EOS RP never rejects Kelvin writes or interleaves them with EVF polling.
+        viewModelScope.launch {
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    delay(25L)
+                    val alreadyKelvin = _uiState.value.params.whiteBalanceCode == 0x09
+                    var wbReady = alreadyKelvin
+                    if (!alreadyKelvin) {
+                        var wbRes = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_WHITE_BALANCE, 0x09)
+                        if (!wbRes.ok && wbRes.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                            controller.recoverFromBusy()
+                            wbRes = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_WHITE_BALANCE, 0x09)
+                        }
+                        if (wbRes.ok) {
+                            wbReady = true
+                            _uiState.update { it.copy(params = it.params.copy(whiteBalanceCode = 0x09)) }
+                            delay(35L)
+                        } else {
+                            val mode = _uiState.value.params.shootingModeLabel
+                            showBanner(CanonEosConstants.describeWriteError(CanonEosConstants.DPC_EOS_WHITE_BALANCE, wbRes.responseCode, mode))
+                        }
+                    }
+
+                    if (wbReady) {
+                        var kRes = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_COLOR_TEMP, kelvin)
+                        if (!kRes.ok && kRes.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                            controller.recoverFromBusy()
+                            kRes = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_COLOR_TEMP, kelvin)
+                        }
+                        if (kRes.ok) {
+                            _uiState.update {
+                                it.copy(params = it.params.copy(colorTempKelvin = kelvin, whiteBalanceCode = 0x09))
+                            }
+                        } else {
+                            val mode = _uiState.value.params.shootingModeLabel
+                            showBanner(CanonEosConstants.describeWriteError(CanonEosConstants.DPC_EOS_COLOR_TEMP, kRes.responseCode, mode))
+                        }
+                    }
+                    controller.drainEventQueue(maxPages = 2)
+                    controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                } finally {
+                    isPropertyBusy.set(false)
+                }
+            }
+        }
+    }
+    fun setWbShiftAb(shift: Int) = writeProperty(CanonEosConstants.DPC_EOS_WB_SHIFT_AB, shift.coerceIn(-9, 9)) { it.copy(wbShiftAb = shift.coerceIn(-9, 9)) }
+    fun setWbShiftGm(shift: Int) = writeProperty(CanonEosConstants.DPC_EOS_WB_SHIFT_GM, shift.coerceIn(-9, 9)) { it.copy(wbShiftGm = shift.coerceIn(-9, 9)) }
+    fun setPictureStyle(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_PICTURE_STYLE, code) { it.copy(pictureStyleCode = code) }
+    fun setColorSpace(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_COLOR_SPACE, code) { it.copy(colorSpaceCode = code) }
+    fun setImageFormat(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_IMAGE_FORMAT, code) { it.copy(imageFormatCode = code) }
+    fun setMovieParam(code: Int) {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        val caps = EosRpCapabilities.forParamsAndCaps(_uiState.value.params, _uiState.value.runtimeCapabilities)
+        val rule = caps.ruleForProperty(CanonEosConstants.DPC_EOS_MOVIE_PARAM)
+        if (!rule.enabled) {
+            showBanner(rule.lockReason ?: "Video resolution locked in ${caps.dialMode.shortLabel}")
+            return
+        }
+        if (!_uiState.value.isConnected) {
+            showBanner("Connect your Canon camera via USB to adjust video resolution")
+            return
+        }
+        viewModelScope.launch {
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    delay(25L)
+                    var res = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_MOVIE_PARAM, code)
+                    if (!res.ok) {
+                        val fallbackRes = controller.setPropertyDetailed(CanonEosConstants.DPC_EOS_MOV_SIZE, code)
+                        if (fallbackRes.ok) {
+                            res = fallbackRes
+                        } else {
+                            appendLog(
+                                "Video Res write failed: 0xD1BE=${res.label}, 0xD1BB=${fallbackRes.label} " +
+                                    "(code=0x${code.toString(16).uppercase()})"
+                            )
+                        }
+                    }
+                    if (res.ok) {
+                        _uiState.update { it.copy(params = it.params.copy(movieParamCode = code)) }
+                        appendLog("Set Video Res/FPS -> ${CanonEosConstants.formatMovieParam(code)}")
+                    } else {
+                        val mode = _uiState.value.params.shootingModeLabel
+                        showBanner(
+                            CanonEosConstants.describeWriteError(
+                                CanonEosConstants.DPC_EOS_MOVIE_PARAM,
+                                res.responseCode,
+                                mode,
+                            ) + " (check Protocol Log for 0xD1CD bytes)"
+                        )
+                    }
+                    controller.drainEventQueue(maxPages = 2)
+                    controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                } finally {
+                    isPropertyBusy.set(false)
+                }
+            }
+        }
+    }
+    fun setMovieSound(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_MOVIE_SOUND, code) { it.copy(movieSoundCode = code) }
+    fun setAspectRatio(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_ASPECT_RATIO, code) { it.copy(aspectRatioCode = code) }
+    fun setHighIsoNr(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_HIGH_ISO_NR, code) { it.copy(highIsoNrCode = code) }
+    fun setAutoPowerOff(sec: Int) = writeProperty(CanonEosConstants.DPC_EOS_AUTO_POWER_OFF, sec) { it.copy(autoPowerOffSec = sec) }
+    fun setDofPreview(enabled: Boolean) = writeProperty(CanonEosConstants.DPC_EOS_EVF_DOF_PREVIEW, if (enabled) 1 else 0) { it.copy(dofPreviewOn = enabled) }
     fun setDriveMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_DRIVE_MODE, code) { it.copy(driveModeCode = code) }
     fun setMeteringMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_METERING_MODE, code) { it.copy(meteringModeCode = code) }
     fun setAfMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_AF_MODE, code) { it.copy(afModeCode = code) }
+    fun setEvfAfMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_EVF_AF_MODE, code) { it.copy(evfAfModeCode = code) }
+
+    fun resyncAllSettings() {
+        if (!_uiState.value.isConnected) {
+            showBanner("Connect your Canon camera via USB first")
+            return
+        }
+        viewModelScope.launch {
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    delay(40L)
+                    controller.recoverFromBusy()
+                    controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                    controller.pollEvents()?.let { applyEventBatch(it, allowModeRefresh = false) }
+                    showBanner("Recovered & synced camera settings")
+                } finally {
+                    isPropertyBusy.set(false)
+                }
+            }
+        }
+    }
+
+    fun unlockCameraControls() {
+        if (!_uiState.value.isConnected) return
+        viewModelScope.launch {
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    val ok = controller.unlockCameraUi()
+                    showBanner(if (ok) "Camera buttons unlocked" else "Camera kept controls restricted")
+                } finally {
+                    isPropertyBusy.set(false)
+                }
+            }
+        }
+    }
 
     private fun writeProperty(
         propCode: Int,
         value: Int,
         optimisticUpdate: (CameraParameters) -> CameraParameters,
     ) {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        val caps = EosRpCapabilities.forParamsAndCaps(_uiState.value.params, _uiState.value.runtimeCapabilities)
+        val rule = caps.ruleForProperty(propCode)
+        if (!rule.enabled) {
+            showBanner(rule.lockReason ?: "${CanonEosConstants.propertyLabel(propCode)} locked in ${caps.dialMode.shortLabel}")
+            return
+        }
         if (!_uiState.value.isConnected) {
-            showBanner("Connect Canon EOS RP via USB-C to adjust settings")
+            showBanner("Connect your Canon camera via USB to adjust settings")
             return
         }
         viewModelScope.launch {
-            val ok = controller.setProperty(propCode, value)
-            if (ok) {
-                _uiState.update { it.copy(params = optimisticUpdate(it.params)) }
-            } else {
-                showBanner("Camera rejected setting in current mode dial position")
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    // Brief yield so an in-flight EVF read releases the USB mutex cleanly before write
+                    delay(25L)
+                    var res = controller.setPropertyDetailed(propCode, value)
+                    // One full self-healing recovery pass if firmware is wedged in RC_DEVICE_BUSY
+                    if (!res.ok && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                        controller.recoverFromBusy()
+                        res = controller.setPropertyDetailed(propCode, value)
+                    }
+                    if (res.ok) {
+                        _uiState.update { it.copy(params = optimisticUpdate(it.params)) }
+                    } else {
+                        val mode = _uiState.value.params.shootingModeLabel
+                        showBanner(CanonEosConstants.describeWriteError(propCode, res.responseCode, mode))
+                    }
+                    controller.drainEventQueue(maxPages = 2)
+                    controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                } finally {
+                    isPropertyBusy.set(false)
+                }
             }
         }
     }
 
     fun onLiveViewTap(normalizedX: Float, normalizedY: Float) {
+        val nx = normalizedX.coerceIn(0.05f, 0.95f)
+        val ny = normalizedY.coerceIn(0.05f, 0.95f)
         _uiState.update {
             it.copy(
-                afReticleX = normalizedX.coerceIn(0.05f, 0.95f),
-                afReticleY = normalizedY.coerceIn(0.05f, 0.95f),
+                afReticleX = nx,
+                afReticleY = ny,
                 afConfirmed = null,
             )
         }
         if (!_uiState.value.isConnected) return
-        viewModelScope.launch {
-            controller.setLiveViewAfPosition(normalizedX, normalizedY)
-            val afOk = controller.doAutoFocus()
-            _uiState.update { it.copy(afConfirmed = afOk) }
+        afJob?.cancel()
+        afJob = viewModelScope.launch {
+            isAfBusy.set(true)
+            try {
+                // Brief yield so any in-flight EVF read releases the USB mutex cleanly
+                delay(30L)
+                // Map unflipped screen coordinates back into camera sensor space if monitor is mirrored
+                val flip = preferences.value.flipMode
+                val camNx = if (flip.scaleX < 0f) 1f - nx else nx
+                val camNy = if (flip.scaleY < 0f) 1f - ny else ny
+                val posOk = controller.setLiveViewAfPosition(camNx, camNy)
+                delay(50L)
+                val afOk = controller.doAutoFocus()
+                _uiState.update { it.copy(afConfirmed = afOk || posOk) }
+                if (!posOk && !afOk) {
+                    showBanner("Touch AF not accepted — check lens AF/MF switch or camera AF mode")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                isAfBusy.set(false)
+            }
         }
     }
 
@@ -551,13 +1453,92 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             5 -> 10
             else -> 1
         }
-        _uiState.update { it.copy(liveViewZoom = next) }
-        if (_uiState.value.isConnected) {
-            viewModelScope.launch { controller.setLiveViewZoom(next) }
+        setPreviewZoom(next)
+    }
+
+    fun setPreviewZoom(zoomFactor: Int) {
+        val target = when {
+            zoomFactor >= 10 -> 10
+            zoomFactor >= 5 -> 5
+            else -> 1
+        }
+        val state = _uiState.value
+        val wasHwActive = state.hardwareZoomActive
+
+        val modeCaps = EosRpCapabilities.forParamsAndCaps(state.params, state.runtimeCapabilities)
+
+        // Fast path: if offline, camera/mode doesn't support HW EVF zoom, or HW zoom already rejected,
+        // apply pure smooth digital monitor zoom immediately with zero flash or USB contention.
+        if (!state.isConnected || !modeCaps.canUseHardwareEvfZoom || hwZoomSupportedForMode == false) {
+            _uiState.update {
+                it.copy(
+                    liveViewZoom = target,
+                    hardwareZoomActive = false,
+                    previewPanX = if (target == 1) 0f else it.previewPanX,
+                    previewPanY = if (target == 1) 0f else it.previewPanY,
+                )
+            }
+            return
+        }
+
+        // Prevent 50x double-zoom glitch: keep hardwareZoomActive untouched until camera responds if it was already active
+        if (wasHwActive) {
+            _uiState.update { it.copy(liveViewZoom = target) }
+        } else {
+            _uiState.update {
+                it.copy(
+                    liveViewZoom = target,
+                    previewPanX = if (target == 1) 0f else it.previewPanX,
+                    previewPanY = if (target == 1) 0f else it.previewPanY,
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    delay(20L)
+                    val hwOk = controller.setLiveViewZoom(target, state.afReticleX, state.afReticleY)
+                    if (target > 1) {
+                        hwZoomSupportedForMode = hwOk
+                    }
+                    _uiState.update { current ->
+                        if (current.liveViewZoom == target) {
+                            current.copy(
+                                hardwareZoomActive = hwOk && target > 1,
+                                previewPanX = if (hwOk || target == 1) 0f else current.previewPanX,
+                                previewPanY = if (hwOk || target == 1) 0f else current.previewPanY,
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                } finally {
+                    isPropertyBusy.set(false)
+                }
+            }
+        }
+    }
+
+    fun updatePreviewPan(deltaNormX: Float, deltaNormY: Float) {
+        _uiState.update { state ->
+            if (state.liveViewZoom <= 1 || state.hardwareZoomActive) {
+                state
+            } else {
+                state.copy(
+                    previewPanX = (state.previewPanX + deltaNormX).coerceIn(-1f, 1f),
+                    previewPanY = (state.previewPanY + deltaNormY).coerceIn(-1f, 1f),
+                )
+            }
         }
     }
 
     fun driveLens(stepCode: Int) {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
         if (!_uiState.value.isConnected) return
         viewModelScope.launch { controller.driveLens(stepCode) }
     }
@@ -567,48 +1548,200 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val next = !_uiState.value.isHalfPressed
         _uiState.update { it.copy(isHalfPressed = next, afConfirmed = if (next) null else it.afConfirmed) }
         viewModelScope.launch {
-            val ok = controller.halfPressShutter(next)
-            if (next) _uiState.update { it.copy(afConfirmed = ok) }
+            isAfBusy.set(true)
+            try {
+                val ok = controller.halfPressShutter(next)
+                if (next) _uiState.update { it.copy(afConfirmed = ok) }
+            } finally {
+                isAfBusy.set(false)
+            }
         }
     }
 
     fun captureShutter() {
+        val caps = EosRpCapabilities.forParamsAndCaps(_uiState.value.params, _uiState.value.runtimeCapabilities)
+        if (!caps.canCaptureStill) {
+            showBanner("Still shutter disabled in Movie mode — ${_uiState.value.activeProfile.photoDialHint}")
+            return
+        }
         if (!_uiState.value.isConnected) {
-            showBanner("Connect Canon EOS RP via USB-C to capture")
+            showBanner("Connect your Canon camera via USB to capture")
             return
         }
         if (_uiState.value.isCapturing) return
         viewModelScope.launch {
+            isShutterBusy.set(true)
             _uiState.update { it.copy(isCapturing = true) }
-            val ok = controller.triggerShutter()
-            _uiState.update {
-                it.copy(
-                    isCapturing = false,
-                    isHalfPressed = false,
-                    shutterFlashTick = if (ok) it.shutterFlashTick + 1 else it.shutterFlashTick,
-                )
+            try {
+                val ok = controller.triggerShutter()
+                _uiState.update {
+                    it.copy(
+                        isCapturing = false,
+                        isHalfPressed = false,
+                        shutterFlashTick = if (ok) it.shutterFlashTick + 1 else it.shutterFlashTick,
+                    )
+                }
+                if (!ok) showBanner("Shutter release blocked — check focus lock or card")
+            } finally {
+                isShutterBusy.set(false)
+                _uiState.update { it.copy(isCapturing = false) }
             }
-            if (!ok) showBanner("Shutter release blocked — check focus lock or card")
         }
     }
 
     fun toggleVideoRecord() {
-        if (preferences.value.videoSourceMode == VideoSourceMode.HDMI_CAPTURE) {
-            toggleHdmiRecording()
+        val state = _uiState.value
+        val prefs = preferences.value
+        val wantProxy = prefs.proxyEnabled
+        val wantUiProxy = wantProxy && prefs.proxyIncludeUi
+        val uiRecActive = state.isRecordingUiProxy || UiScreenRecordService.state.value.isRecording
+        val hdmiActive = state.isRecordingHdmi || hdmiCapture.isRecording
+        val anyRecording = state.isRecordingVideo || state.isRecordingProxy || proxyRecorder.isRecording || uiRecActive || hdmiActive || gyroLogger.isLogging
+        if (anyRecording) {
+            viewModelScope.launch {
+                if (hdmiActive) {
+                    hdmiTimerJob?.cancel()
+                    hdmiTimerJob = null
+                    val saved = hdmiCapture.stopRecording()
+                    _uiState.update {
+                        it.copy(
+                            isRecordingHdmi = false,
+                            hdmiElapsedSec = 0,
+                            lastHdmiRecording = saved ?: it.lastHdmiRecording,
+                        )
+                    }
+                    if (saved != null) {
+                        loadLocalMedia()
+                        showBanner("Saved HDMI master: ${saved.filename} (${saved.codec.shortLabel}, ${saved.durationSec}s)")
+                    }
+                }
+                if (state.isRecordingVideo) {
+                    lastCameraRecordState = 3
+                    val stopped = controller.setMovieRecording(false)
+                    stopRecordingTimer()
+                    _uiState.update { it.copy(isRecordingVideo = false) }
+                    if (!stopped) appendLog("SD stop command returned warning")
+                }
+                if (uiRecActive) {
+                    UiScreenRecordService.stop(getApplication())
+                }
+                if (proxyRecorder.isRecording || (state.isRecordingProxy && !uiRecActive)) {
+                    stopProxyRecording()
+                }
+                if (gyroLogger.isLogging || state.isLoggingGyro) {
+                    stopGyroLogging(announce = true)
+                }
+            }
             return
         }
-        if (!_uiState.value.isConnected) {
-            showBanner("Connect Canon EOS RP via USB-C to record video")
-            return
-        }
-        val next = !_uiState.value.isRecordingVideo
-        viewModelScope.launch {
-            val ok = controller.setMovieRecording(next)
-            if (ok) {
-                _uiState.update { it.copy(isRecordingVideo = next, recordingElapsedSec = if (next) 0 else it.recordingElapsedSec) }
-                if (next) startRecordingTimer() else stopRecordingTimer()
+
+        // v2 HDMI Capture Card External Recording path (works standalone or synced with USB-C camera control)
+        val wantHdmi = prefs.videoSourceMode == VideoSourceMode.HDMI_CAPTURE
+        if (wantHdmi) {
+            if (!hdmiCapture.isPreviewing) {
+                showBanner("Start HDMI capture preview in USB Link first")
+                return
+            }
+            val started = hdmiCapture.startRecording(
+                codec = prefs.hdmiCodec,
+                recordAudio = prefs.hdmiRecordAudio,
+            )
+            if (started) {
+                _uiState.update { it.copy(isRecordingHdmi = true, hdmiElapsedSec = 0) }
+                startHdmiTimer()
+                val wantGyro = prefs.gyroLogEnabled && gyroLogger.hasGyroSensor
+                if (wantGyro) startGyroLoggingInternal("HDMI")
+                if (prefs.syncCameraSdRec && state.isConnected) {
+                    val caps = EosRpCapabilities.forParamsAndCaps(state.params, state.runtimeCapabilities)
+                    if (caps.canRecordCameraMovie) {
+                        viewModelScope.launch {
+                            val sdOk = controller.setMovieRecording(true)
+                            if (sdOk) {
+                                lastCameraRecordState = 4
+                                _uiState.update { it.copy(isRecordingVideo = true, recordingElapsedSec = 0) }
+                                startRecordingTimer()
+                                showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) + Camera SD")
+                            } else {
+                                showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) — SD REC rejected")
+                            }
+                        }
+                    } else {
+                        showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) — switch camera to Movie for SD sync")
+                    }
+                } else {
+                    showBanner("Recording HDMI (${prefs.hdmiCodec.shortLabel}) to Movies/RP Tether")
+                }
             } else {
-                showBanner("Switch camera dial to Movie mode to record")
+                showBanner("Could not start HDMI external recording")
+            }
+            return
+        }
+
+        // Allow recording Full App UI tutorials even when the camera is disconnected
+        if (!state.isConnected) {
+            if (wantUiProxy) {
+                _uiState.update { it.copy(uiRecordPromptTick = it.uiRecordPromptTick + 1) }
+                showBanner("Approve screen capture to record Full App UI tutorial")
+            } else {
+                showBanner("Connect your Canon camera via USB to record (or enable Proxy + Full UI)")
+            }
+            return
+        }
+
+        val caps = EosRpCapabilities.forParamsAndCaps(state.params, state.runtimeCapabilities)
+        val wantGyro = preferences.value.gyroLogEnabled && gyroLogger.hasGyroSensor
+
+        // Prevent sending rejected Movie Record commands when camera is in a Photo mode
+        if (!caps.canRecordCameraMovie) {
+            if (!wantProxy) {
+                showBanner("${state.activeProfile.movieDialHint} (or turn PRX ON)")
+                return
+            }
+            if (wantUiProxy) {
+                _uiState.update { it.copy(uiRecordPromptTick = it.uiRecordPromptTick + 1) }
+                showBanner("Approve screen capture to record Full App UI tutorial")
+                return
+            }
+            viewModelScope.launch {
+                val proxyOk = startProxyRecordingInternal()
+                val gyroOk = if (proxyOk && wantGyro) startGyroLoggingInternal("PROXY") else false
+                if (proxyOk) {
+                    showBanner(
+                        if (gyroOk) "Recording Proxy MP4 + Gyroflow .gcsv"
+                        else "Recording phone Proxy MP4 (turn dial to Movie for SD REC)"
+                    )
+                } else {
+                    showBanner("Start Live View to record Proxy MP4")
+                }
+            }
+            return
+        }
+
+        // Start SD recording in Movie mode, plus mobile Proxy MP4 (Feed or Full UI) & Gyroflow .gcsv
+        viewModelScope.launch {
+            val sdOk = controller.setMovieRecording(true)
+            if (sdOk) {
+                lastCameraRecordState = 4
+                _uiState.update { it.copy(isRecordingVideo = true, recordingElapsedSec = 0) }
+                startRecordingTimer()
+            }
+            if (wantUiProxy) {
+                _uiState.update { it.copy(uiRecordPromptTick = it.uiRecordPromptTick + 1) }
+                if (sdOk && wantGyro) startGyroLoggingInternal("EOSRP")
+                showBanner(
+                    if (sdOk) "Recording SD — approve screen capture for Full App UI"
+                    else "Approve screen capture to record Full App UI"
+                )
+            } else {
+                val proxyOk = if (wantProxy) startProxyRecordingInternal() else false
+                val gyroOk = if ((sdOk || proxyOk) && wantGyro) startGyroLoggingInternal("EOSRP") else false
+                val gyroSuffix = if (gyroOk) " + Gyro" else ""
+                when {
+                    sdOk && proxyOk -> showBanner("Recording SD + Proxy MP4$gyroSuffix")
+                    sdOk && !wantProxy -> showBanner("Recording to camera SD card$gyroSuffix")
+                    !sdOk && proxyOk -> showBanner("Camera REC rejected — recording Proxy MP4$gyroSuffix")
+                    !sdOk -> showBanner("Camera could not start recording — check SD card & Movie mode")
+                }
             }
         }
     }
@@ -628,17 +1761,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         recordingTimerJob = null
     }
 
-    // Gallery
+    // Gallery (SD Card over PTP + App-recorded Proxy Clips & Saved Photos)
+    fun setGallerySource(source: GallerySource) {
+        _uiState.update { it.copy(gallerySource = source) }
+        if (source == GallerySource.RECORDED) {
+            loadLocalMedia()
+        } else if (_uiState.value.isConnected && _uiState.value.galleryItems.isEmpty() && !_uiState.value.galleryLoading) {
+            loadCardGallery()
+        }
+    }
+
+    fun loadLocalMedia() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(localMediaLoading = true) }
+            val media = MediaStoreSaver.loadAppMedia(getApplication())
+            _uiState.update { it.copy(localMediaItems = media, localMediaLoading = false) }
+        }
+    }
+
+    fun selectLocalMedia(item: LocalMediaItem?) {
+        _uiState.update { it.copy(selectedLocalMedia = item) }
+    }
+
     fun loadCardGallery() {
         if (!_uiState.value.isConnected) return
         thumbnailJob?.cancel()
         viewModelScope.launch {
+            isGalleryBusy.set(true)
             _uiState.update { it.copy(galleryLoading = true) }
-            val items = controller.fetchCardMedia(maxItems = 60)
+            val items = try {
+                controller.fetchCardMedia(maxItems = 60)
+            } finally {
+                isGalleryBusy.set(false)
+            }
             _uiState.update { it.copy(galleryItems = items, galleryLoading = false) }
             thumbnailJob = launch {
                 for (item in items) {
-                    if (!isActive || !_uiState.value.isConnected) break
+                    if (!isActive || !_uiState.value.isConnected || activeDestination != AppDestination.GALLERY) break
                     val thumb = controller.fetchThumbnail(item.objectHandle) ?: continue
                     _uiState.update { state ->
                         state.copy(
@@ -661,22 +1820,74 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectGalleryItem(item: CameraGalleryItem?) {
         _uiState.update { it.copy(selectedGalleryItem = item) }
+        if (item == null || !_uiState.value.isConnected) return
+        // Auto-load crisp full-resolution preview over PTP for JPEG photos
+        if (item.mediaKind == MediaKind.JPEG && item.fullPreview == null && !item.isLoadingPreview) {
+            viewModelScope.launch {
+                isGalleryBusy.set(true)
+                updateGalleryItem(item.objectHandle) { it.copy(isLoadingPreview = true) }
+                val bmp = try {
+                    val bytes = controller.fetchFullObject(item.objectHandle)
+                    if (bytes != null) FrameAnalyzer.decodeJpegScaled(bytes, maxLongEdge = 1600) else null
+                } finally {
+                    isGalleryBusy.set(false)
+                }
+                updateGalleryItem(item.objectHandle) {
+                    it.copy(
+                        fullPreview = bmp ?: it.fullPreview,
+                        isLoadingPreview = false,
+                    )
+                }
+            }
+        }
     }
 
     fun downloadGalleryItem(item: CameraGalleryItem) {
         if (!_uiState.value.isConnected) return
+        if (item.fileSizeBytes > 480L * 1024L * 1024L) {
+            showBanner("File is over 480 MB — copy via SD card reader")
+            return
+        }
         viewModelScope.launch {
-            updateGalleryItem(item.objectHandle) { it.copy(isDownloading = true) }
-            val bytes = controller.fetchFullObject(item.objectHandle)
-            val saved = if (bytes != null) {
-                MediaStoreSaver.saveJpeg(getApplication(), bytes, item.filename) != null
-            } else {
-                false
+            isGalleryBusy.set(true)
+            updateGalleryItem(item.objectHandle) { it.copy(isDownloading = true, downloadProgress = 0) }
+            val savedUri: String? = try {
+                // Brief yield so any in-flight EVF read exits cleanly before bulk object streaming
+                delay(50L)
+                MediaStoreSaver.saveStreamedMedia(
+                    context = getApplication(),
+                    displayName = item.filename,
+                    mediaKind = item.mediaKind,
+                ) { outStream ->
+                    controller.fetchObjectToStream(
+                        objectHandle = item.objectHandle,
+                        outputStream = outStream,
+                        expectedBytes = item.fileSizeBytes,
+                        onProgress = { pct ->
+                            updateGalleryItem(item.objectHandle) { it.copy(downloadProgress = pct) }
+                        },
+                    )
+                }
+            } finally {
+                isGalleryBusy.set(false)
             }
-            updateGalleryItem(item.objectHandle) { it.copy(isDownloading = false, savedToDevice = saved) }
+            val saved = savedUri != null
+            updateGalleryItem(item.objectHandle) {
+                it.copy(
+                    isDownloading = false,
+                    downloadProgress = if (saved) 100 else 0,
+                    savedToDevice = saved,
+                    localVideoUri = if (item.mediaKind == MediaKind.VIDEO && savedUri != null) savedUri else it.localVideoUri,
+                )
+            }
+            if (saved && item.mediaKind != MediaKind.RAW) loadLocalMedia()
             showBanner(
-                if (saved) "Saved ${item.filename} to Pictures/RP Tether"
-                else "Unable to save ${item.filename}",
+                when {
+                    saved && item.mediaKind == MediaKind.VIDEO -> "Saved ${item.filename} — ready to play"
+                    saved && item.mediaKind == MediaKind.RAW -> "Saved ${item.filename} to Download/RP Tether"
+                    saved -> "Saved ${item.filename} to Pictures/RP Tether"
+                    else -> "Download failed for ${item.filename} — check USB link & retry"
+                },
             )
         }
     }
@@ -699,7 +1910,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startIntervalometer() {
         if (!_uiState.value.isConnected) {
-            showBanner("Connect Canon EOS RP via USB-C to start intervalometer")
+            showBanner("Connect your Canon camera via USB to start intervalometer")
             return
         }
         val config = _uiState.value.intervalometer
@@ -739,31 +1950,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
-                if (config.bracketingEnabled) {
-                    val offsets = listOf(-evSteps, 0, evSteps)
-                    for (offset in offsets) {
-                        if (!isActive || !_uiState.value.isConnected) break
-                        val idx = (baseEvIndex + offset).coerceIn(0, CanonEosConstants.EXPOSURE_COMP_OPTIONS.lastIndex)
+                isShutterBusy.set(true)
+                try {
+                    if (config.bracketingEnabled) {
+                        val offsets = listOf(-evSteps, 0, evSteps)
+                        for (offset in offsets) {
+                            if (!isActive || !_uiState.value.isConnected) break
+                            val idx = (baseEvIndex + offset).coerceIn(0, CanonEosConstants.EXPOSURE_COMP_OPTIONS.lastIndex)
+                            controller.setProperty(
+                                CanonEosConstants.DPC_EOS_EXPOSURE_COMP,
+                                CanonEosConstants.EXPOSURE_COMP_OPTIONS[idx].code,
+                            )
+                            delay(120L)
+                            controller.triggerShutter(if (config.bulbEnabled) config.bulbDurationSec * 1000L else 0L)
+                            delay(250L)
+                        }
+                        // Restore base EV
                         controller.setProperty(
                             CanonEosConstants.DPC_EOS_EXPOSURE_COMP,
-                            CanonEosConstants.EXPOSURE_COMP_OPTIONS[idx].code,
+                            CanonEosConstants.EXPOSURE_COMP_OPTIONS[baseEvIndex].code,
                         )
-                        delay(120L)
-                        controller.triggerShutter(if (config.bulbEnabled) config.bulbDurationSec * 1000L else 0L)
-                        delay(250L)
+                    } else {
+                        val ok = controller.triggerShutter(
+                            bulbHoldMs = if (config.bulbEnabled) config.bulbDurationSec * 1000L else 0L
+                        )
+                        if (ok) {
+                            _uiState.update { it.copy(shutterFlashTick = it.shutterFlashTick + 1) }
+                        }
                     }
-                    // Restore base EV
-                    controller.setProperty(
-                        CanonEosConstants.DPC_EOS_EXPOSURE_COMP,
-                        CanonEosConstants.EXPOSURE_COMP_OPTIONS[baseEvIndex].code,
-                    )
-                } else {
-                    val ok = controller.triggerShutter(
-                        bulbHoldMs = if (config.bulbEnabled) config.bulbDurationSec * 1000L else 0L
-                    )
-                    if (ok) {
-                        _uiState.update { it.copy(shutterFlashTick = it.shutterFlashTick + 1) }
-                    }
+                } finally {
+                    isShutterBusy.set(false)
                 }
 
                 if (shot < config.totalShots) {
@@ -812,26 +2028,230 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setShowLevelLine(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowLevelLine(enabled) }
     fun setAutoSaveCaptures(enabled: Boolean) = viewModelScope.launch { prefsRepo.setAutoSaveCaptures(enabled) }
     fun setKeepScreenAwake(enabled: Boolean) = viewModelScope.launch { prefsRepo.setKeepScreenAwake(enabled) }
+    fun setHighBrightnessBoost(enabled: Boolean) = viewModelScope.launch { prefsRepo.setHighBrightnessBoost(enabled) }
+    fun toggleHighBrightnessBoost() {
+        val next = !preferences.value.highBrightnessBoost
+        setHighBrightnessBoost(next)
+        showBanner(if (next) "Outdoor max brightness ON" else "Screen brightness restored")
+    }
+    fun setVolumeShutterEnabled(enabled: Boolean) = viewModelScope.launch { prefsRepo.setVolumeShutterEnabled(enabled) }
+
+    /**
+     * Handles hardware volume key presses on the Monitor screen when enabled.
+     * Returns true if the press was consumed as a shutter or REC trigger.
+     */
+    fun triggerHardwareShutterOrRecord(): Boolean {
+        if (!preferences.value.volumeShutterEnabled || activeDestination != AppDestination.MONITOR) {
+            return false
+        }
+        val caps = EosRpCapabilities.forParamsAndCaps(_uiState.value.params, _uiState.value.runtimeCapabilities)
+        val hdmiReady = preferences.value.videoSourceMode == VideoSourceMode.HDMI_CAPTURE && _uiState.value.hdmiPreviewActive
+        if (caps.canRecordCameraMovie || hdmiReady || _uiState.value.isRecordingVideo || _uiState.value.isRecordingProxy || _uiState.value.isRecordingHdmi) {
+            toggleVideoRecord()
+        } else {
+            captureShutter()
+        }
+        return true
+    }
+
+    // ---- v2 HDMI / UVC Capture Card Controls ----
+
+    fun scanExternalCameras() {
+        val cams = hdmiCapture.discoverExternalCameras()
+        _uiState.update { it.copy(availableExternalCameras = cams) }
+        val extCount = cams.count { it.isExternal }
+        appendLog("Scanned Camera2 bus: ${cams.size} camera(s), $extCount external UVC/HDMI")
+        showBanner(
+            if (extCount > 0) "Found $extCount external HDMI/UVC capture device(s)"
+            else "No external UVC capture card detected (${cams.size} built-in)"
+        )
+    }
+
+    fun setVideoSourceMode(mode: VideoSourceMode) = viewModelScope.launch {
+        prefsRepo.setVideoSourceMode(mode)
+        if (mode == VideoSourceMode.HDMI_CAPTURE) {
+            if (_uiState.value.liveViewActive) {
+                setLiveView(false)
+            }
+            scanExternalCameras()
+            showBanner("Source: HDMI Capture Card")
+        } else {
+            if (hdmiCapture.isPreviewing || hdmiCapture.isRecording) {
+                stopHdmiPreviewInternal()
+            }
+            if (_uiState.value.isConnected && !preferences.value.usbControlOnlyMode) {
+                setLiveView(true)
+            }
+            showBanner("Source: USB-C Live View")
+        }
+    }
+
+    fun selectHdmiCamera(cameraId: String) = viewModelScope.launch {
+        prefsRepo.setHdmiCameraId(cameraId)
+        if (hdmiCapture.isPreviewing && !hdmiCapture.isRecording) {
+            startHdmiPreviewInternal(cameraId)
+        }
+    }
+
+    fun setHdmiCodec(codec: AndroidExternalCodec) = viewModelScope.launch {
+        prefsRepo.setHdmiCodec(codec)
+        showBanner("HDMI codec: ${codec.shortLabel}")
+    }
+
+    fun setHdmiRecordAudio(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setHdmiRecordAudio(enabled)
+    }
+
+    fun setUsbControlOnlyMode(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setUsbControlOnlyMode(enabled)
+        if (enabled && _uiState.value.liveViewActive) {
+            setLiveView(false)
+            showBanner("USB-C Control-Only ON — USB Live View paused")
+        } else if (!enabled && _uiState.value.isConnected && preferences.value.videoSourceMode != VideoSourceMode.HDMI_CAPTURE) {
+            setLiveView(true)
+            showBanner("USB-C Live View resumed")
+        } else {
+            showBanner(if (enabled) "USB-C Control-Only ON" else "USB-C Control-Only OFF")
+        }
+    }
+
+    fun setSyncCameraSdRec(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setSyncCameraSdRec(enabled)
+        showBanner(if (enabled) "Sync Camera SD REC enabled" else "External HDMI recording only")
+    }
+
+    fun toggleHdmiPreview() {
+        if (hdmiCapture.isPreviewing || hdmiCapture.isRecording) {
+            stopHdmiPreviewInternal()
+            showBanner("HDMI capture stopped")
+            return
+        }
+        if (!hdmiCapture.hasCameraPermission()) {
+            pendingHdmiStart = true
+            _uiState.update { it.copy(hdmiPermissionPromptTick = it.hdmiPermissionPromptTick + 1) }
+            showBanner("Grant Camera permission to open HDMI/UVC capture card")
+            return
+        }
+        startHdmiPreviewInternal(preferences.value.hdmiCameraId)
+    }
+
+    fun onHdmiPermissionsResult(cameraGranted: Boolean) {
+        val shouldStart = pendingHdmiStart
+        pendingHdmiStart = false
+        if (cameraGranted && shouldStart) {
+            startHdmiPreviewInternal(preferences.value.hdmiCameraId)
+        } else if (!cameraGranted) {
+            showBanner("Camera permission denied — cannot open HDMI/UVC device")
+        }
+    }
+
+    private fun startHdmiPreviewInternal(preferredId: String) {
+        val cams = hdmiCapture.discoverExternalCameras()
+        _uiState.update { it.copy(availableExternalCameras = cams) }
+        val target = cams.firstOrNull { it.id == preferredId }
+            ?: cams.firstOrNull { it.isExternal }
+            ?: cams.firstOrNull()
+        if (target == null) {
+            showBanner("No Camera2 / HDMI UVC device found")
+            return
+        }
+        if (_uiState.value.liveViewActive) {
+            setLiveView(false)
+        }
+        val ok = hdmiCapture.startPreview(
+            cameraId = target.id,
+            recordAudio = preferences.value.hdmiRecordAudio,
+        ) { frame, fps ->
+            hdmiFrameJob?.cancel()
+            hdmiFrameJob = viewModelScope.launch {
+                val processed = processFrame(
+                    baseFrame = frame,
+                    prefs = preferences.value,
+                    includeAnalysis = true,
+                )
+                _uiState.update {
+                    it.copy(
+                        liveViewBitmap = frame,
+                        displayBitmap = processed.displayBitmap,
+                        overlayMaskBitmap = processed.overlayMask,
+                        scopeBitmap = processed.scopeBitmap,
+                        histogram = processed.histogram,
+                        hdmiFps = fps,
+                    )
+                }
+            }
+        }
+        if (ok) {
+            viewModelScope.launch {
+                prefsRepo.setHdmiCameraId(target.id)
+                prefsRepo.setVideoSourceMode(VideoSourceMode.HDMI_CAPTURE)
+            }
+            showBanner("Opening ${target.label}")
+        }
+    }
+
+    private fun stopHdmiPreviewInternal() {
+        hdmiTimerJob?.cancel()
+        hdmiTimerJob = null
+        hdmiFrameJob?.cancel()
+        hdmiFrameJob = null
+        hdmiCapture.stopAll()
+        _uiState.update {
+            it.copy(
+                hdmiPreviewActive = false,
+                isRecordingHdmi = false,
+                hdmiElapsedSec = 0,
+                hdmiFps = 0f,
+            )
+        }
+    }
+
+    private fun startHdmiTimer() {
+        hdmiTimerJob?.cancel()
+        hdmiTimerJob = viewModelScope.launch {
+            while (isActive && _uiState.value.isRecordingHdmi) {
+                delay(1000L)
+                _uiState.update { it.copy(hdmiElapsedSec = it.hdmiElapsedSec + 1) }
+            }
+        }
+    }
     fun setLiveViewFpsCap(fps: Int) = viewModelScope.launch { prefsRepo.setLiveViewFpsCap(fps) }
     fun setScopeMode(mode: ScopeMode) = viewModelScope.launch { prefsRepo.setScopeMode(mode) }
+    fun setScopeSize(size: ScopeSize) = viewModelScope.launch { prefsRepo.setScopeSize(size) }
     fun cycleScopeMode() {
         val next = ScopeMode.entries[(preferences.value.scopeMode.ordinal + 1) % ScopeMode.entries.size]
         setScopeMode(next)
     }
+    fun cycleScopeSize() {
+        val next = preferences.value.scopeSize.next()
+        setScopeSize(next)
+        showBanner("Scope size: ${next.label}")
+    }
     fun setSelectedLutId(id: String) = viewModelScope.launch {
+        liveIntensityOverride = null
         prefsRepo.setSelectedLutId(id)
         if (id != LutEngine.LUT_NONE_ID) {
             appendLog("LUT active: ${_uiState.value.availableLuts.find { it.id == id }?.name ?: id}")
         }
     }
-    fun setLutIntensity(intensity: Float) = viewModelScope.launch { prefsRepo.setLutIntensity(intensity) }
+    fun setLutIntensity(intensity: Float) = viewModelScope.launch {
+        liveIntensityOverride = intensity.coerceIn(0f, 1f)
+        reprocessCurrentFrame()
+        prefsRepo.setLutIntensity(intensity)
+    }
     fun setLutSplitCompare(enabled: Boolean) = viewModelScope.launch { prefsRepo.setLutSplitCompare(enabled) }
     fun setLutSplitPosition(pos: Float) {
         _uiState.update { it.copy(lutSplitPosition = pos.coerceIn(0.1f, 0.9f)) }
+        reprocessCurrentFrame()
     }
     fun setShowFalseColor(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowFalseColor(enabled) }
     fun setShowBlueOnly(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowBlueOnly(enabled) }
     fun setAspectMatte(matte: AspectMatte) = viewModelScope.launch { prefsRepo.setAspectMatte(matte) }
+    fun cycleAspectMatte() {
+        val next = preferences.value.aspectMatte.next()
+        setAspectMatte(next)
+        appendLog("Aspect ratio guide: ${next.label}")
+    }
     fun setMatteOpacity(opacity: Float) = viewModelScope.launch { prefsRepo.setMatteOpacity(opacity) }
     fun setShowSafeZones(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowSafeZones(enabled) }
     fun setAnamorphicDesqueeze(mode: AnamorphicDesqueeze) = viewModelScope.launch { prefsRepo.setAnamorphicDesqueeze(mode) }
@@ -841,27 +2261,147 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         appendLog("Anamorphic de-squeeze: ${next.label} (${next.aspectLabel(1.5f)})")
     }
     fun setFlipMode(mode: ImageFlipMode) = viewModelScope.launch { prefsRepo.setFlipMode(mode) }
+    fun setProxyEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setProxyEnabled(enabled)
+        if (!enabled && (proxyRecorder.isRecording || _uiState.value.isRecordingProxy)) {
+            stopProxyRecording()
+        } else {
+            showBanner(if (enabled) "Proxy MP4 enabled — starts with REC" else "Proxy MP4 disabled")
+        }
+    }
     fun setProxyBakeLut(enabled: Boolean) = viewModelScope.launch { prefsRepo.setProxyBakeLut(enabled) }
     fun setProxyBakeDesqueeze(enabled: Boolean) = viewModelScope.launch { prefsRepo.setProxyBakeDesqueeze(enabled) }
     fun setProxyBitrateMbps(mbps: Int) = viewModelScope.launch { prefsRepo.setProxyBitrateMbps(mbps) }
+    fun setProxyIncludeUi(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setProxyIncludeUi(enabled)
+        if (!enabled && UiScreenRecordService.state.value.isRecording) {
+            UiScreenRecordService.stop(getApplication())
+        }
+        showBanner(
+            if (enabled) "Proxy source: Full App UI (tutorial mode)"
+            else "Proxy source: Clean camera feed only"
+        )
+    }
+
+    fun onUiCapturePermissionGranted(resultCode: Int, data: Intent) {
+        val bitrate = preferences.value.proxyBitrateMbps
+        UiScreenRecordService.start(
+            context = getApplication(),
+            resultCode = resultCode,
+            data = data,
+            bitrateMbps = bitrate,
+            fps = ProxyVideoMath.TARGET_CFR_FPS,
+        )
+        if (preferences.value.gyroLogEnabled && gyroLogger.hasGyroSensor && !gyroLogger.isLogging) {
+            startGyroLoggingInternal("UI_TUT")
+        }
+        appendLog("Started full-UI tutorial screen recording")
+        showBanner("Recording entire app UI (24fps MP4) — tap STOP when done")
+    }
+
+    fun onUiCapturePermissionDenied() {
+        appendLog("Full-UI tutorial screen capture cancelled by user")
+        showBanner("Screen capture cancelled")
+    }
+    fun setGyroLogEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setGyroLogEnabled(enabled)
+        if (!enabled && gyroLogger.isLogging) {
+            stopGyroLogging(announce = true)
+        } else if (enabled && !gyroLogger.hasGyroSensor) {
+            showBanner("This phone has no gyroscope sensor for Gyroflow logging")
+        } else {
+            showBanner(if (enabled) "Gyroflow .gcsv logging enabled — syncs with REC" else "Gyroflow .gcsv logging disabled")
+        }
+    }
+
+    private fun startGyroLoggingInternal(clipTag: String?): Boolean {
+        val ok = gyroLogger.start(clipTag)
+        if (ok) {
+            _uiState.update { it.copy(isLoggingGyro = true, gyroSampleCount = 0, gyroCurrentHz = 0f) }
+            gyroTimerJob?.cancel()
+            gyroTimerJob = viewModelScope.launch {
+                while (isActive && _uiState.value.isLoggingGyro) {
+                    delay(500L)
+                    _uiState.update {
+                        it.copy(
+                            gyroSampleCount = gyroLogger.currentSampleCount,
+                            gyroCurrentHz = gyroLogger.currentHz,
+                        )
+                    }
+                }
+            }
+        }
+        return ok
+    }
+
+    private fun stopGyroLogging(announce: Boolean) {
+        gyroTimerJob?.cancel()
+        gyroTimerJob = null
+        viewModelScope.launch {
+            val saved = gyroLogger.stop()
+            _uiState.update {
+                it.copy(
+                    isLoggingGyro = false,
+                    gyroCurrentHz = 0f,
+                    lastGyroLog = saved ?: it.lastGyroLog,
+                )
+            }
+            if (announce && saved != null) {
+                showBanner("Saved gyro log: ${saved.filename} (${saved.sampleCount} pts • ${saved.sizeLabel})")
+            }
+        }
+    }
+
     fun toggleCleanHudMode() {
         _uiState.update { it.copy(cleanHudMode = !it.cleanHudMode) }
     }
 
-    fun toggleProxyRecording() {
-        if (proxyRecorder.isRecording) {
-            stopProxyRecording()
-            return
+    fun toggleSettingsLock() {
+        val nextLocked = !_uiState.value.settingsLocked
+        _uiState.update { state ->
+            val closeSettingsDrawer = nextLocked && state.activeDial in setOf(
+                ActiveDial.SHUTTER,
+                ActiveDial.APERTURE,
+                ActiveDial.ISO,
+                ActiveDial.EV,
+                ActiveDial.WB,
+                ActiveDial.FOCUS,
+                ActiveDial.QUICK,
+            )
+            state.copy(
+                settingsLocked = nextLocked,
+                activeDial = if (closeSettingsDrawer) ActiveDial.NONE else state.activeDial,
+            )
         }
+        showBanner(if (nextLocked) "Settings locked — camera controls protected" else "Settings unlocked")
+    }
+
+    fun setVerticalMode(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setVerticalMode(enabled)
+        showBanner(if (enabled) "Vertical filming mode (9:16)" else "Horizontal filming mode")
+    }
+
+    fun toggleVerticalMode() {
+        setVerticalMode(!preferences.value.verticalMode)
+    }
+
+    fun cycleVerticalPreviewRotation() = viewModelScope.launch {
+        val next = when (preferences.value.verticalPreviewRotation) {
+            0 -> 90
+            90 -> 270
+            else -> 0
+        }
+        prefsRepo.setVerticalPreviewRotation(next)
+        showBanner(if (next == 0) "Preview upright (0°)" else "Preview rotated ${next}° (L-bracket)")
+    }
+
+    private suspend fun startProxyRecordingInternal(): Boolean {
+        if (proxyRecorder.isRecording) return true
         val state = _uiState.value
-        if (!state.isConnected) {
-            showBanner("Connect Canon EOS RP via USB-C to record proxy MP4")
-            return
-        }
         val srcBitmap = state.liveViewBitmap
         if (srcBitmap == null) {
-            showBanner("Start Live View before recording a mobile proxy")
-            return
+            appendLog("Proxy skipped: Live View frame not ready")
+            return false
         }
         val prefs = preferences.value
         val desqueeze = if (prefs.proxyBakeDesqueeze) prefs.anamorphicDesqueeze.factor else 1.0f
@@ -869,7 +2409,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             srcWidth = srcBitmap.width,
             srcHeight = srcBitmap.height,
             desqueezeFactor = desqueeze,
-            maxLongEdge = 1280,
+            maxLongEdge = ProxyVideoMath.MAX_PROXY_LONG_EDGE,
         )
         val activeLutName = if (prefs.proxyBakeLut && prefs.selectedLutId != LutEngine.LUT_NONE_ID) {
             state.availableLuts.find { it.id == prefs.selectedLutId }?.name
@@ -879,29 +2419,38 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val config = ProxyRecordingConfig(
             width = encW,
             height = encH,
-            bitrateMbps = prefs.proxyBitrateMbps,
-            fpsHint = prefs.liveViewFpsCap.coerceIn(10, 30),
+            bitrateMbps = ProxyVideoMath.clampAdaptiveBitrateMbps(prefs.proxyBitrateMbps),
+            fpsHint = ProxyVideoMath.TARGET_CFR_FPS,
             bakeLut = prefs.proxyBakeLut,
             bakeDesqueeze = prefs.proxyBakeDesqueeze,
             lutLabel = activeLutName,
         )
-        viewModelScope.launch {
-            val res = proxyRecorder.start(config)
-            res.onSuccess { filename ->
-                _uiState.update {
-                    it.copy(
-                        isRecordingProxy = true,
-                        proxyElapsedSec = 0,
-                        proxyFrameCount = 0,
-                        statusBanner = "Recording proxy MP4 (${encW}x${encH})",
-                    )
-                }
-                startProxyTimer()
-                appendLog("Saving mobile proxy to Movies/RP Tether/$filename")
-            }.onFailure { err ->
-                showBanner("Proxy encoder error: ${err.message ?: "Unsupported device codec"}")
-            }
+        val initialFrame = if (prefs.proxyBakeLut && !prefs.showFalseColor && !prefs.showBlueOnly) {
+            state.displayBitmap ?: srcBitmap
+        } else {
+            srcBitmap
         }
+        val res = proxyRecorder.start(
+            config = config,
+            initialBitmap = initialFrame,
+            initialFlipX = prefs.flipMode.scaleX,
+            initialFlipY = prefs.flipMode.scaleY,
+        )
+        res.onSuccess { filename ->
+            _uiState.update {
+                it.copy(
+                    isRecordingProxy = true,
+                    proxyElapsedSec = 0,
+                    proxyFrameCount = 0,
+                    proxyActualFps = ProxyVideoMath.TARGET_CFR_FPS.toFloat(),
+                )
+            }
+            startProxyTimer()
+            appendLog("Saving 24fps CFR proxy to Movies/RP Tether/$filename")
+        }.onFailure { err ->
+            appendLog("Proxy encoder error: ${err.message ?: "Unsupported device codec"}")
+        }
+        return res.isSuccess
     }
 
     private fun stopProxyRecording() {
@@ -913,11 +2462,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     isRecordingProxy = false,
                     proxyElapsedSec = 0,
+                    proxyActualFps = 0f,
                     lastProxyRecording = saved ?: it.lastProxyRecording,
                 )
             }
             if (saved != null) {
-                showBanner("Saved proxy: ${saved.filename} (${saved.sizeLabel})")
+                loadLocalMedia()
+                showBanner("Saved proxy: ${saved.filename} (${String.format("%.1f", saved.avgFps)}fps • ${saved.sizeLabel})")
             } else {
                 showBanner("Proxy stopped (no frames recorded)")
             }
@@ -927,9 +2478,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun startProxyTimer() {
         proxyTimerJob?.cancel()
         proxyTimerJob = viewModelScope.launch {
+            var tick = 0
             while (isActive && _uiState.value.isRecordingProxy) {
-                delay(1000L)
-                _uiState.update { it.copy(proxyElapsedSec = it.proxyElapsedSec + 1) }
+                delay(500L)
+                tick++
+                _uiState.update {
+                    it.copy(
+                        proxyElapsedSec = tick / 2,
+                        proxyFrameCount = proxyRecorder.currentFrameCount,
+                        proxyActualFps = proxyRecorder.currentFps,
+                    )
+                }
             }
         }
     }
@@ -976,259 +2535,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             reloadAvailableLuts()
             showBanner("Deleted custom LUT")
-        }
-    }
-
-    // HDMI/UVC Capture Card & USB-C Control-Only (v2)
-
-    fun hasHdmiCameraPermission(): Boolean = hdmiService.hasCameraPermission()
-
-    fun onHdmiPermissionDenied() {
-        showBanner("Camera permission required for HDMI/UVC capture card")
-        appendLog("HDMI/UVC permission denied")
-    }
-
-    fun scanHdmiDevices() {
-        val found = hdmiService.discoverExternalCameras()
-        _uiState.update { it.copy(hdmiDevices = found) }
-        val prefsNow = preferences.value
-        if (prefsNow.hdmiCameraId.isBlank() && found.isNotEmpty()) {
-            val preferred = found.firstOrNull { it.isExternal } ?: found.first()
-            viewModelScope.launch { prefsRepo.setHdmiCameraId(preferred.id) }
-        }
-        appendLog("HDMI/UVC scan: ${found.size} camera(s), ${found.count { it.isExternal }} external")
-    }
-
-    fun setVideoSourceMode(mode: VideoSourceMode) {
-        viewModelScope.launch {
-            val prev = preferences.value.videoSourceMode
-            prefsRepo.setVideoSourceMode(mode)
-            if (prev == mode) return@launch
-            if (mode == VideoSourceMode.HDMI_CAPTURE) {
-                if (preferences.value.usbControlOnlyMode) {
-                    stopUsbLiveViewOnly()
-                }
-                scanHdmiDevices()
-                showBanner("HDMI Capture mode active — tap Start Preview in USB Link")
-            } else {
-                hdmiTimerJob?.cancel()
-                hdmiTimerJob = null
-                hdmiService.stopAll()
-                _uiState.update {
-                    it.copy(
-                        liveViewActive = false,
-                        hdmiCaptureActive = false,
-                        hdmiRecordingActive = false,
-                        hdmiRecordingElapsedSec = 0,
-                    )
-                }
-                if (_uiState.value.isConnected) {
-                    setLiveView(true)
-                }
-                showBanner("Switched back to USB Live View")
-            }
-        }
-    }
-
-    fun setHdmiCamera(camera: ExternalCameraInfo) {
-        viewModelScope.launch {
-            prefsRepo.setHdmiCameraId(camera.id)
-            if (hdmiService.isPreviewing && !hdmiService.isRecording) {
-                startHdmiPreview(camera.id)
-            }
-        }
-    }
-
-    fun setHdmiCodec(codec: AndroidExternalCodec) = viewModelScope.launch { prefsRepo.setHdmiCodec(codec) }
-    fun setHdmiRecordAudio(enabled: Boolean) = viewModelScope.launch { prefsRepo.setHdmiRecordAudio(enabled) }
-    fun setHdmiSyncCameraSdRec(enabled: Boolean) = viewModelScope.launch { prefsRepo.setHdmiSyncCameraSdRec(enabled) }
-
-    fun setUsbControlOnlyMode(enabled: Boolean) {
-        viewModelScope.launch {
-            prefsRepo.setUsbControlOnlyMode(enabled)
-            if (enabled && preferences.value.videoSourceMode == VideoSourceMode.HDMI_CAPTURE) {
-                stopUsbLiveViewOnly()
-                showBanner("USB-C Control-Only enabled (EVF paused)")
-            }
-        }
-    }
-
-    fun toggleHdmiPreview() {
-        if (hdmiService.isRecording) {
-            toggleHdmiRecording()
-            return
-        }
-        if (hdmiService.isPreviewing) {
-            hdmiService.stopAll()
-            _uiState.update { it.copy(liveViewActive = false, liveViewFps = 0f) }
-            showBanner("HDMI preview stopped")
-        } else {
-            val targetId = preferences.value.hdmiCameraId.ifBlank {
-                _uiState.value.hdmiDevices.firstOrNull { it.isExternal }?.id
-                    ?: _uiState.value.hdmiDevices.firstOrNull()?.id.orEmpty()
-            }
-            if (targetId.isBlank()) {
-                scanHdmiDevices()
-                showBanner("No external HDMI/UVC capture card found")
-                return
-            }
-            startHdmiPreview(targetId)
-        }
-    }
-
-    private fun startHdmiPreview(cameraId: String) {
-        viewModelScope.launch {
-            if (preferences.value.usbControlOnlyMode) {
-                stopUsbLiveViewOnly()
-            }
-            val ok = hdmiService.startPreview(
-                cameraId = cameraId,
-                recordAudio = preferences.value.hdmiRecordAudio,
-            ) { bmp, fps -> onHdmiPreviewFrame(bmp, fps) }
-            if (ok) {
-                _uiState.update { it.copy(liveViewActive = true) }
-                showBanner("HDMI preview active ($cameraId)")
-            } else {
-                showBanner(hdmiService.status.value.lastError ?: "Failed to open HDMI capture device")
-            }
-        }
-    }
-
-    private fun toggleHdmiRecording() {
-        val prefs = preferences.value
-        val state = _uiState.value
-        if (hdmiService.isRecording || state.hdmiRecordingActive) {
-            hdmiTimerJob?.cancel()
-            hdmiTimerJob = null
-            if (state.isRecordingVideo) {
-                viewModelScope.launch {
-                    controller.setMovieRecording(false)
-                    stopRecordingTimer()
-                    _uiState.update { it.copy(isRecordingVideo = false) }
-                }
-            }
-            val saved = hdmiService.stopRecording()
-            _uiState.update {
-                it.copy(
-                    hdmiRecordingActive = false,
-                    hdmiRecordingElapsedSec = 0,
-                    hdmiLastRecording = saved ?: it.hdmiLastRecording,
-                )
-            }
-            if (saved != null) {
-                showBanner("Saved ${saved.codec.shortLabel}: ${saved.filename}")
-            } else {
-                showBanner("HDMI recording stopped")
-            }
-            return
-        }
-
-        if (!hdmiService.isPreviewing) {
-            showBanner("Start HDMI capture preview first")
-            return
-        }
-        val started = hdmiService.startRecording(
-            codec = prefs.hdmiCodec,
-            recordAudio = prefs.hdmiRecordAudio,
-        )
-        if (!started) {
-            showBanner("Failed to start HDMI recording")
-            return
-        }
-        _uiState.update { it.copy(hdmiRecordingActive = true, hdmiRecordingElapsedSec = 0) }
-        hdmiTimerJob?.cancel()
-        hdmiTimerJob = viewModelScope.launch {
-            while (isActive && _uiState.value.hdmiRecordingActive) {
-                delay(1000L)
-                _uiState.update { it.copy(hdmiRecordingElapsedSec = it.hdmiRecordingElapsedSec + 1) }
-            }
-        }
-        if (prefs.hdmiSyncCameraSdRec && state.isConnected) {
-            viewModelScope.launch {
-                val sdOk = controller.setMovieRecording(true)
-                if (sdOk) {
-                    _uiState.update { it.copy(isRecordingVideo = true, recordingElapsedSec = 0) }
-                    startRecordingTimer()
-                    showBanner("Recording HDMI [${prefs.hdmiCodec.shortLabel}] + Camera SD")
-                } else {
-                    appendLog("Camera SD sync skipped — switch dial to Movie")
-                    showBanner("Recording HDMI [${prefs.hdmiCodec.shortLabel}]")
-                }
-            }
-        } else {
-            showBanner("Recording HDMI master [${prefs.hdmiCodec.shortLabel}]")
-        }
-    }
-
-    private suspend fun stopUsbLiveViewOnly() {
-        liveViewJob?.cancel()
-        liveViewJob = null
-        if (_uiState.value.isConnected) {
-            controller.setLiveViewEnabled(false)
-            appendLog("USB-C EVF stopped — keeping USB-C strictly for camera control")
-        }
-    }
-
-    private fun onHdmiPreviewFrame(baseFrame: android.graphics.Bitmap, fps: Float) {
-        if (!isHdmiFrameBusy.compareAndSet(false, true)) return
-        viewModelScope.launch {
-            try {
-                hdmiAnalysisTick++
-                val prefs = preferences.value
-                val graded = when {
-                    prefs.showFalseColor -> CinemaScopes.renderFalseColor(baseFrame)
-                    prefs.showBlueOnly -> CinemaScopes.renderBlueOnly(baseFrame)
-                    prefs.selectedLutId != LutEngine.LUT_NONE_ID -> {
-                        val cube = LutEngine.resolveLut(getApplication(), prefs.selectedLutId)
-                        if (cube != null) {
-                            LutEngine.applyLut(
-                                source = baseFrame,
-                                lut = cube,
-                                intensity = prefs.lutIntensity,
-                                splitCompare = prefs.lutSplitCompare,
-                                splitPosition = _uiState.value.lutSplitPosition,
-                            )
-                        } else baseFrame
-                    }
-                    else -> baseFrame
-                }
-                val tick = hdmiAnalysisTick
-                val hist = if (prefs.scopeMode == ScopeMode.HISTOGRAM && tick % 3 == 0) {
-                    FrameAnalyzer.analyze(baseFrame)
-                } else _uiState.value.histogram
-                val scopeBmp = if (prefs.scopeMode != ScopeMode.NONE && prefs.scopeMode != ScopeMode.HISTOGRAM && tick % 3 == 0) {
-                    when (prefs.scopeMode) {
-                        ScopeMode.WAVEFORM -> CinemaScopes.renderWaveform(baseFrame)
-                        ScopeMode.PARADE -> CinemaScopes.renderParade(baseFrame)
-                        ScopeMode.VECTORSCOPE -> CinemaScopes.renderVectorscope(baseFrame)
-                        else -> null
-                    }
-                } else if (prefs.scopeMode == ScopeMode.NONE || prefs.scopeMode == ScopeMode.HISTOGRAM) null
-                else _uiState.value.scopeBitmap
-                val overlay = if ((prefs.showFocusPeaking || prefs.showZebra) && !prefs.showFalseColor && tick % 3 == 0) {
-                    FrameAnalyzer.buildOverlayMask(
-                        source = baseFrame,
-                        focusPeaking = prefs.showFocusPeaking,
-                        zebra = prefs.showZebra,
-                        zebraIreThreshold = prefs.zebraIreThreshold,
-                    )
-                } else if ((!prefs.showFocusPeaking && !prefs.showZebra) || prefs.showFalseColor) null
-                else _uiState.value.overlayMaskBitmap
-
-                _uiState.update {
-                    it.copy(
-                        liveViewActive = true,
-                        liveViewBitmap = baseFrame,
-                        displayBitmap = graded,
-                        overlayMaskBitmap = overlay,
-                        scopeBitmap = scopeBmp,
-                        histogram = hist,
-                        liveViewFps = fps,
-                    )
-                }
-            } finally {
-                isHdmiFrameBusy.set(false)
-            }
         }
     }
 

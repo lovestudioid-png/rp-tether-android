@@ -38,6 +38,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.Icons
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.drawscope.rotate
+import com.example.cinema.HorizonLevelState
 import com.example.data.GridOverlayMode
 import com.example.ui.theme.ControlHousing
 import com.example.ui.theme.DeepGlassScrim
@@ -75,18 +86,18 @@ fun StatusPill(
         border = BorderStroke(1.dp, HairlineBorder),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(7.dp)
+                    .size(6.dp)
                     .background(dotColor, CircleShape)
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 color = OpticalWhite,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -200,6 +211,8 @@ fun CompactToolChip(
 fun LiveHistogramOverlay(
     data: HistogramData,
     modifier: Modifier = Modifier,
+    scopeSize: com.example.cinema.ScopeSize = com.example.cinema.ScopeSize.MEDIUM,
+    onCycleSize: (() -> Unit)? = null,
 ) {
     Surface(
         modifier = modifier,
@@ -207,28 +220,55 @@ fun LiveHistogramOverlay(
         color = DeepGlassScrim,
         border = BorderStroke(1.dp, HairlineBorder),
     ) {
-        Column(modifier = Modifier.padding(6.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "HIST",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = EtchedSilver,
-                )
-                Text(
-                    text = String.format("%.0f%%", data.highlightClipPercent),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (data.highlightClipPercent > 5f) TallyCrimson else EtchedSilver,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = "HIST",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EtchedSilver,
+                    )
+                    Text(
+                        text = String.format("%.0f%%", data.highlightClipPercent),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (data.highlightClipPercent > 5f) TallyCrimson else EtchedSilver,
+                    )
+                }
+                if (onCycleSize != null) {
+                    Box(
+                        modifier = Modifier
+                            .testTag("btn_resize_scope")
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onCycleSize),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = Color.Black.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, FocusGreen.copy(alpha = 0.65f)),
+                        ) {
+                            Text(
+                                text = "${scopeSize.shortLabel} ⤢",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = OpticalWhite,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
             }
-            Spacer(modifier = Modifier.height(3.dp))
+            Spacer(modifier = Modifier.height(2.dp))
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(42.dp)
+                    .height(scopeSize.histHeightDp.dp)
             ) {
                 val w = size.width
                 val h = size.height
@@ -284,6 +324,7 @@ fun ViewfinderGuidesOverlay(
     afY: Float,
     afConfirmed: Boolean?,
     modifier: Modifier = Modifier,
+    horizonState: HorizonLevelState? = null,
 ) {
     Canvas(modifier = modifier) {
         val w = size.width
@@ -319,21 +360,77 @@ fun ViewfinderGuidesOverlay(
         if (showLevelLine) {
             val cy = h / 2f
             val cx = w / 2f
-            val span = w * 0.14f
-            drawLine(
-                color = OpticalWhite.copy(alpha = 0.4f),
-                start = Offset(cx - span, cy),
-                end = Offset(cx - 22f, cy),
-                strokeWidth = 2f,
-                cap = StrokeCap.Round,
-            )
-            drawLine(
-                color = OpticalWhite.copy(alpha = 0.4f),
-                start = Offset(cx + 22f, cy),
-                end = Offset(cx + span, cy),
-                strokeWidth = 2f,
-                cap = StrokeCap.Round,
-            )
+            val span = minOf(w, h) * 0.24f
+            val gap = 22.dp.toPx()
+            val live = horizonState?.takeIf { it.hasSensor }
+            if (live != null) {
+                val barColor = if (live.isLevel) FocusGreen else OpticalWhite.copy(alpha = 0.78f)
+                val refColor = if (live.isLevel) FocusGreen.copy(alpha = 0.55f) else OpticalWhite.copy(alpha = 0.3f)
+                val barStroke = if (live.isLevel) 2.5.dp.toPx() else 1.8.dp.toPx()
+
+                // Fixed outer reference horizon wings
+                drawLine(
+                    color = refColor,
+                    start = Offset(cx - span - 14.dp.toPx(), cy),
+                    end = Offset(cx - span - 2.dp.toPx(), cy),
+                    strokeWidth = 1.5.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = refColor,
+                    start = Offset(cx + span + 2.dp.toPx(), cy),
+                    end = Offset(cx + span + 14.dp.toPx(), cy),
+                    strokeWidth = 1.5.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+
+                // Subtle vertical pitch offset marker (clamped +/- 30 deg -> +/- 28dp)
+                val pitchOffsetPx = (live.pitchDeg.coerceIn(-30f, 30f) / 30f) * 24.dp.toPx()
+                val pitchColor = if (kotlin.math.abs(live.pitchDeg) <= 1.5f) FocusGreen else ExposureAmber.copy(alpha = 0.75f)
+                drawCircle(
+                    color = pitchColor,
+                    radius = 2.5.dp.toPx(),
+                    center = Offset(cx, cy + pitchOffsetPx),
+                )
+
+                // Rotating live horizon bar matching real-world tilt
+                rotate(degrees = live.rollDeg, pivot = Offset(cx, cy)) {
+                    drawLine(
+                        color = barColor,
+                        start = Offset(cx - span, cy),
+                        end = Offset(cx - gap, cy),
+                        strokeWidth = barStroke,
+                        cap = StrokeCap.Round,
+                    )
+                    drawLine(
+                        color = barColor,
+                        start = Offset(cx + gap, cy),
+                        end = Offset(cx + span, cy),
+                        strokeWidth = barStroke,
+                        cap = StrokeCap.Round,
+                    )
+                    // Small perpendicular center ticks on inner wing tips
+                    val tick = 4.dp.toPx()
+                    drawLine(barColor, Offset(cx - gap, cy - tick), Offset(cx - gap, cy + tick), strokeWidth = barStroke * 0.7f)
+                    drawLine(barColor, Offset(cx + gap, cy - tick), Offset(cx + gap, cy + tick), strokeWidth = barStroke * 0.7f)
+                }
+            } else {
+                // Static reference fallback when device has no gravity/accelerometer sensor
+                drawLine(
+                    color = OpticalWhite.copy(alpha = 0.4f),
+                    start = Offset(cx - span, cy),
+                    end = Offset(cx - gap, cy),
+                    strokeWidth = 2f,
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = OpticalWhite.copy(alpha = 0.4f),
+                    start = Offset(cx + gap, cy),
+                    end = Offset(cx + span, cy),
+                    strokeWidth = 2f,
+                    cap = StrokeCap.Round,
+                )
+            }
         }
 
         // Corner-bracket AF reticle
@@ -416,3 +513,60 @@ fun TactileDeckCard(
         }
     }
 }
+
+/**
+ * Compact EOS RP battery pill with a subtle pulsing crimson alert when <= 15%.
+ */
+@Composable
+fun BatteryStatusPill(
+    percent: Int,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    val isLow = percent <= 15
+    val pulseAlpha = if (isLow) {
+        val transition = rememberInfiniteTransition(label = "battery_low_pulse")
+        val anim by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 700),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "battery_low_alpha",
+        )
+        anim
+    } else {
+        1f
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        color = if (isLow) TallyCrimson.copy(alpha = 0.16f * pulseAlpha) else DeepGlassScrim,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isLow) TallyCrimson.copy(alpha = 0.55f + 0.45f * pulseAlpha) else HairlineBorder,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = if (compact) 6.dp else 7.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(
+                imageVector = if (isLow) Icons.Rounded.BatteryAlert else Icons.Rounded.BatteryChargingFull,
+                contentDescription = if (isLow) "Low camera battery" else "Camera battery",
+                tint = if (isLow) TallyCrimson else FocusGreen,
+                modifier = Modifier.size(if (compact) 12.dp else 13.dp),
+            )
+            Text(
+                text = "$percent%",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (isLow) FontWeight.Bold else FontWeight.Medium,
+                color = if (isLow) TallyCrimson else OpticalWhite,
+            )
+        }
+    }
+}
+

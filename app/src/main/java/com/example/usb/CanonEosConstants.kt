@@ -2,12 +2,13 @@ package com.example.usb
 
 /**
  * Standard PTP and Canon EOS vendor-extended USB opcodes, event codes,
- * property codes, and value lookup tables tailored for the Canon EOS RP
- * (USB VID 0x04A9 / PID 0x32DA).
+ * property codes, and value lookup tables for compatible Canon EOS cameras
+ * (USB VID 0x04A9 — EOS R, RP, M, DSLR, and Rebel series).
  */
 object CanonEosConstants {
     const val CANON_VENDOR_ID = 0x04A9 // 1193
     const val CANON_EOS_RP_PRODUCT_ID = 0x32DA // 13018
+    const val CANON_EOS_RP_PRODUCT_ID_ALT = 0x32E2 // 13026 (regional/firmware variant)
 
     // USB Interface class/subclass/protocol for Still Image (PTP/MTP)
     const val USB_CLASS_STILL_IMAGE = 6
@@ -27,7 +28,13 @@ object CanonEosConstants {
     const val RC_SESSION_NOT_OPEN = 0x2003
     const val RC_INVALID_TRANSACTION_ID = 0x2004
     const val RC_OPERATION_NOT_SUPPORTED = 0x2005
+    const val RC_PARAMETER_NOT_SUPPORTED = 0x2006
+    const val RC_DEVICE_PROP_NOT_SUPPORTED = 0x200A
+    const val RC_STORE_FULL = 0x200C
+    const val RC_ACCESS_DENIED = 0x200F
+    const val RC_INVALID_CODE_FORMAT = 0x2016
     const val RC_DEVICE_BUSY = 0x2019
+    const val RC_INVALID_PARAMETER = 0x201D
     const val RC_SESSION_ALREADY_OPEN = 0x201E
     const val RC_OBJECT_NOT_READY = 0xA102
 
@@ -49,6 +56,8 @@ object CanonEosConstants {
     const val OC_EOS_GET_EVENT = 0x9116
     const val OC_EOS_TRANSFER_COMPLETE = 0x9117
     const val OC_EOS_CANCEL_TRANSFER = 0x9118
+    const val OC_EOS_UI_LOCK = 0x911B
+    const val OC_EOS_UI_UNLOCK = 0x911C
     const val OC_EOS_KEEP_DEVICE_ON = 0x911D
     const val OC_EOS_REMOTE_RELEASE_ON = 0x9128
     const val OC_EOS_REMOTE_RELEASE_OFF = 0x9129
@@ -56,8 +65,9 @@ object CanonEosConstants {
     const val OC_EOS_DO_AF = 0x9154
     const val OC_EOS_DRIVE_LENS = 0x9155
     const val OC_EOS_SET_LV_ZOOM = 0x9158
-    const val OC_EOS_SET_LV_ZOOM_POS = 0x915A
-    const val OC_EOS_SET_LV_AF_FRAME = 0x915E
+    const val OC_EOS_SET_LV_ZOOM_POS = 0x9159
+    const val OC_EOS_SET_LV_AF_FRAME = 0x915A
+    const val OC_EOS_TOUCH_AF_POSITION = 0x915B
     const val OC_EOS_AF_CANCEL = 0x9160
     const val OC_EOS_MOVIE_SELECT_SW_ON = 0x91A8
     const val OC_EOS_MOVIE_SELECT_SW_OFF = 0x91A9
@@ -66,7 +76,8 @@ object CanonEosConstants {
     const val EC_EOS_OBJECT_ADDED_EX = 0xC181
     const val EC_EOS_PROP_VALUE_CHANGED = 0xC189
     const val EC_EOS_AVAIL_LIST_CHANGED = 0xC18A
-    const val EC_EOS_AF_RESULT = 0xC1A0
+    const val EC_EOS_RECORDING_TIME = 0xC195
+    const val EC_EOS_AF_RESULT = 0xC1A3
 
     // Canon EOS Device Property Codes
     const val DPC_EOS_APERTURE = 0xD101
@@ -74,18 +85,36 @@ object CanonEosConstants {
     const val DPC_EOS_ISO = 0xD103
     const val DPC_EOS_EXPOSURE_COMP = 0xD104
     const val DPC_EOS_SHOOTING_MODE = 0xD105
+    const val DPC_EOS_AE_MODE_DIAL = 0xD138
+    const val DPC_EOS_AE_MODE_CUSTOM = 0xD139
     const val DPC_EOS_DRIVE_MODE = 0xD106
     const val DPC_EOS_METERING_MODE = 0xD107
     const val DPC_EOS_AF_MODE = 0xD108
     const val DPC_EOS_WHITE_BALANCE = 0xD109
     const val DPC_EOS_COLOR_TEMP = 0xD10A
+    const val DPC_EOS_WB_SHIFT_AB = 0xD10B
+    const val DPC_EOS_WB_SHIFT_GM = 0xD10C
+    const val DPC_EOS_HIGH_ISO_NR = 0xD10E
+    const val DPC_EOS_PICTURE_STYLE = 0xD110
     const val DPC_EOS_BATTERY_LEVEL = 0xD111
+    const val DPC_EOS_COLOR_SPACE = 0xD10F
     const val DPC_EOS_AVAILABLE_SHOTS = 0xD11B
     const val DPC_EOS_IMAGE_FORMAT = 0xD120
     const val DPC_EOS_EVF_OUTPUT_DEVICE = 0xD1B0
     const val DPC_EOS_EVF_MODE = 0xD1B1
+    const val DPC_EOS_EVF_COLOR_TEMP = 0xD1B2
+    const val DPC_EOS_EVF_DOF_PREVIEW = 0xD1B2
     const val DPC_EOS_EVF_ZOOM = 0xD1B4
+    const val DPC_EOS_EVF_AF_MODE = 0xD1BA
     const val DPC_EOS_RECORD_STATE = 0xD1B8
+    const val DPC_EOS_AUTO_POWER_OFF = 0xD114
+    const val DPC_EOS_MOV_SIZE = 0xD1BB
+    const val DPC_EOS_MOVIE_PARAM = 0xD1BE
+    const val DPC_EOS_MOVIE_PARAM2 = 0xD1CA
+    const val DPC_EOS_MOVIE_PARAM3 = 0xD1CC
+    const val DPC_EOS_MOVIE_PARAM4 = 0xD1CD
+    const val DPC_EOS_MOVIE_SOUND = 0xD195
+    const val DPC_EOS_ASPECT_RATIO = 0xD1D0
 
     // EVF Output Device bitmask
     const val EVF_OUTPUT_OFF = 0x00
@@ -198,6 +227,10 @@ object CanonEosConstants {
         EnumOption(0x93, "1/2500"),
         EnumOption(0x95, "1/3200"),
         EnumOption(0x98, "1/4000"),
+        EnumOption(0x9B, "1/5000"),
+        EnumOption(0x9D, "1/6400"),
+        EnumOption(0xA0, "1/8000"),
+        EnumOption(0xA8, "1/16000"),
     )
 
     val ISO_OPTIONS = listOf(
@@ -231,6 +264,7 @@ object CanonEosConstants {
         EnumOption(0x90, "40000"),
         EnumOption(0x98, "51200"),
         EnumOption(0xA0, "102400"),
+        EnumOption(0xA8, "204800"),
     )
 
     val EXPOSURE_COMP_OPTIONS = listOf(
@@ -268,13 +302,114 @@ object CanonEosConstants {
         EnumOption(0x09, "Kelvin"),
     )
 
+    val COLOR_TEMP_OPTIONS = listOf(
+        EnumOption(2500, "2500K"),
+        EnumOption(2800, "2800K"),
+        EnumOption(3000, "3000K"),
+        EnumOption(3200, "3200K"),
+        EnumOption(3600, "3600K"),
+        EnumOption(4000, "4000K"),
+        EnumOption(4300, "4300K"),
+        EnumOption(4800, "4800K"),
+        EnumOption(5000, "5000K"),
+        EnumOption(5200, "5200K"),
+        EnumOption(5500, "5500K"),
+        EnumOption(5600, "5600K"),
+        EnumOption(6000, "6000K"),
+        EnumOption(6500, "6500K"),
+        EnumOption(7000, "7000K"),
+        EnumOption(7500, "7500K"),
+        EnumOption(8000, "8000K"),
+        EnumOption(9000, "9000K"),
+        EnumOption(10000, "10000K"),
+    )
+
+    val WB_SHIFT_OPTIONS = (-9..9).map { step ->
+        val label = when {
+            step > 0 -> "+$step"
+            else -> "$step"
+        }
+        EnumOption(step, label)
+    }
+
+    val PICTURE_STYLE_OPTIONS = listOf(
+        EnumOption(0x87, "Auto"),
+        EnumOption(0x81, "Standard"),
+        EnumOption(0x82, "Portrait"),
+        EnumOption(0x83, "Landscape"),
+        EnumOption(0x88, "Fine Detail"),
+        EnumOption(0x84, "Neutral"),
+        EnumOption(0x85, "Faithful"),
+        EnumOption(0x86, "Monochrome"),
+        EnumOption(0x21, "User 1"),
+        EnumOption(0x22, "User 2"),
+        EnumOption(0x23, "User 3"),
+    )
+
+    val COLOR_SPACE_OPTIONS = listOf(
+        EnumOption(0x01, "sRGB"),
+        EnumOption(0x02, "AdobeRGB"),
+    )
+
+    val IMAGE_FORMAT_OPTIONS = listOf(
+        EnumOption(0x0013, "L Fine"),
+        EnumOption(0x0012, "L Norm"),
+        EnumOption(0x0113, "M Fine"),
+        EnumOption(0x0213, "S1 Fine"),
+        EnumOption(0x0513, "S2"),
+        EnumOption(0x0610, "RAW"),
+        EnumOption(0x0616, "C-RAW"),
+        EnumOption(0x06100013, "RAW+L"),
+        EnumOption(0x06160013, "C-RAW+L"),
+    )
+
+    val MOVIE_PARAM_OPTIONS = listOf(
+        EnumOption(0x0101, "4K 24p"),
+        EnumOption(0x0102, "4K 25p"),
+        EnumOption(0x0201, "1080 24p"),
+        EnumOption(0x0202, "1080 25p"),
+        EnumOption(0x0203, "1080 30p"),
+        EnumOption(0x0204, "1080 50p"),
+        EnumOption(0x0205, "1080 60p"),
+        EnumOption(0x0305, "720 60p"),
+    )
+
+    val MOVIE_SOUND_OPTIONS = listOf(
+        EnumOption(0x00, "Auto"),
+        EnumOption(0x01, "Manual"),
+        EnumOption(0x02, "Disable"),
+    )
+
+    val ASPECT_RATIO_OPTIONS = listOf(
+        EnumOption(0x00, "3:2"),
+        EnumOption(0x01, "4:3"),
+        EnumOption(0x02, "16:9"),
+        EnumOption(0x03, "1:1"),
+    )
+
+    val HIGH_ISO_NR_OPTIONS = listOf(
+        EnumOption(0x00, "Off"),
+        EnumOption(0x01, "Low"),
+        EnumOption(0x02, "Standard"),
+        EnumOption(0x03, "High"),
+    )
+
+    val AUTO_POWER_OFF_OPTIONS = listOf(
+        EnumOption(30, "30s"),
+        EnumOption(60, "1m"),
+        EnumOption(120, "2m"),
+        EnumOption(240, "4m"),
+        EnumOption(480, "8m"),
+        EnumOption(900, "15m"),
+        EnumOption(0, "Off"),
+    )
+
     val DRIVE_MODE_OPTIONS = listOf(
         EnumOption(0x00, "Single"),
         EnumOption(0x01, "High Burst"),
         EnumOption(0x04, "Low Burst"),
         EnumOption(0x10, "Timer 10s"),
         EnumOption(0x11, "Timer 2s"),
-        EnumOption(0x07, "Silent"),
     )
 
     val METERING_MODE_OPTIONS = listOf(
@@ -290,20 +425,34 @@ object CanonEosConstants {
         EnumOption(0x03, "Manual"),
     )
 
+    val EVF_AF_MODE_OPTIONS = listOf(
+        EnumOption(0x00, "Face+Track"),
+        EnumOption(0x01, "1-Pt AF"),
+        EnumOption(0x03, "Spot AF"),
+        EnumOption(0x04, "Expand"),
+        EnumOption(0x06, "Zone AF"),
+    )
+
     val SHOOTING_MODE_LABELS = mapOf(
         0x00 to "P",
         0x01 to "Tv",
         0x02 to "Av",
         0x03 to "M",
         0x04 to "B",
-        0x09 to "Scene+",
-        0x0C to "Fv",
-        0x0E to "SCN",
+        0x07 to "C1",
+        0x07 to "C1",
+        0x09 to "A+",
+        0x10 to "C2",
+        0x11 to "C3",
         0x14 to "Movie",
-        0x22 to "C1",
-        0x23 to "C2",
-        0x24 to "C3",
+        0x16 to "A+",
+        0x19 to "SCN",
+        0x37 to "Fv",
     )
+
+    val VIDEO_SHOOTING_MODES = setOf(0x14)
+
+    fun isVideoShootingMode(code: Int): Boolean = code in VIDEO_SHOOTING_MODES
 
     fun formatAperture(code: Int): String =
         APERTURE_OPTIONS.find { it.code == code }?.label ?: if (code == 0) "--" else "f/?"
@@ -320,6 +469,48 @@ object CanonEosConstants {
     fun formatWhiteBalance(code: Int): String =
         WHITE_BALANCE_OPTIONS.find { it.code == code }?.label ?: "AWB"
 
+    fun formatColorTemp(kelvin: Int): String =
+        if (kelvin in 2000..12000) "${kelvin}K" else "5200K"
+
+    fun formatPictureStyle(code: Int): String =
+        PICTURE_STYLE_OPTIONS.find { it.code == code }?.label ?: "Standard"
+
+    fun formatPictureStyleShort(code: Int): String = when (code) {
+        0x87 -> "Auto"
+        0x81 -> "Std"
+        0x82 -> "Port"
+        0x83 -> "Land"
+        0x88 -> "Fine"
+        0x84 -> "Ntl"
+        0x85 -> "Fth"
+        0x86 -> "Mono"
+        0x21 -> "U1"
+        0x22 -> "U2"
+        0x23 -> "U3"
+        else -> "Std"
+    }
+
+    fun formatColorSpace(code: Int): String =
+        COLOR_SPACE_OPTIONS.find { it.code == code }?.label ?: "sRGB"
+
+    fun formatImageFormat(code: Int): String =
+        IMAGE_FORMAT_OPTIONS.find { it.code == code }?.label ?: "0x${code.toString(16).uppercase()}"
+
+    fun formatMovieParam(code: Int): String =
+        MOVIE_PARAM_OPTIONS.find { it.code == code }?.label ?: "0x${code.toString(16).uppercase()}"
+
+    fun formatMovieSound(code: Int): String =
+        MOVIE_SOUND_OPTIONS.find { it.code == code }?.label ?: "Auto"
+
+    fun formatAspectRatio(code: Int): String =
+        ASPECT_RATIO_OPTIONS.find { it.code == code }?.label ?: "3:2"
+
+    fun formatHighIsoNr(code: Int): String =
+        HIGH_ISO_NR_OPTIONS.find { it.code == code }?.label ?: "Standard"
+
+    fun formatAutoPowerOff(sec: Int): String =
+        AUTO_POWER_OFF_OPTIONS.find { it.code == sec }?.label ?: "${sec}s"
+
     fun formatDriveMode(code: Int): String =
         DRIVE_MODE_OPTIONS.find { it.code == code }?.label ?: "Single"
 
@@ -329,8 +520,52 @@ object CanonEosConstants {
     fun formatAfMode(code: Int): String =
         AF_MODE_OPTIONS.find { it.code == code }?.label ?: "One-Shot"
 
+    fun formatEvfAfMode(code: Int): String =
+        EVF_AF_MODE_OPTIONS.find { it.code == code }?.label ?: "Face+Track"
+
     fun formatShootingMode(code: Int): String =
-        SHOOTING_MODE_LABELS[code] ?: "M"
+        SHOOTING_MODE_LABELS[code] ?: if (code == 0) "P" else "Mode ${code.toString(16).uppercase()}"
+
+    fun propertyLabel(code: Int): String = when (code) {
+        DPC_EOS_APERTURE -> "Aperture"
+        DPC_EOS_SHUTTER_SPEED -> "Shutter speed"
+        DPC_EOS_ISO -> "ISO"
+        DPC_EOS_EXPOSURE_COMP -> "Exposure comp"
+        DPC_EOS_WHITE_BALANCE -> "White balance"
+        DPC_EOS_COLOR_TEMP -> "Color temp"
+        DPC_EOS_WB_SHIFT_AB -> "WB Shift A/B"
+        DPC_EOS_WB_SHIFT_GM -> "WB Shift G/M"
+        DPC_EOS_PICTURE_STYLE -> "Picture Style"
+        DPC_EOS_COLOR_SPACE -> "Color Space"
+        DPC_EOS_IMAGE_FORMAT -> "Image Quality"
+        DPC_EOS_AE_MODE_DIAL -> "Mode Dial"
+        DPC_EOS_MOV_SIZE -> "Movie Size"
+        DPC_EOS_MOVIE_PARAM -> "Video Res/FPS"
+        DPC_EOS_MOVIE_PARAM4 -> "Video Res/FPS (R/RP)"
+        DPC_EOS_MOVIE_SOUND -> "Movie Sound"
+        DPC_EOS_ASPECT_RATIO -> "Aspect Ratio"
+        DPC_EOS_HIGH_ISO_NR -> "High ISO NR"
+        DPC_EOS_AUTO_POWER_OFF -> "Auto Power Off"
+        DPC_EOS_DRIVE_MODE -> "Drive Mode"
+        DPC_EOS_METERING_MODE -> "Metering"
+        DPC_EOS_AF_MODE -> "AF Mode"
+        DPC_EOS_EVF_AF_MODE -> "LV AF Method"
+        DPC_EOS_EVF_DOF_PREVIEW -> "DoF Preview"
+        else -> "Setting"
+    }
+
+    fun describeWriteError(propCode: Int, responseCode: Int, modeLabel: String): String {
+        val name = propertyLabel(propCode)
+        return when (responseCode) {
+            RC_DEVICE_BUSY -> "$name: camera busy — wait a moment and retry"
+            RC_OPERATION_NOT_SUPPORTED, RC_DEVICE_PROP_NOT_SUPPORTED ->
+                "$name not adjustable over USB on this firmware"
+            RC_PARAMETER_NOT_SUPPORTED, RC_INVALID_PARAMETER, RC_INVALID_CODE_FORMAT ->
+                "$name value not allowed in $modeLabel mode"
+            RC_ACCESS_DENIED -> "$name locked by camera switch/menu"
+            else -> "$name rejected in $modeLabel (${responseCodeLabel(responseCode)})"
+        }
+    }
 
     fun responseCodeLabel(code: Int): String = when (code) {
         RC_OK -> "OK"
@@ -338,9 +573,16 @@ object CanonEosConstants {
         RC_SESSION_NOT_OPEN -> "Session Not Open"
         RC_INVALID_TRANSACTION_ID -> "Invalid Transaction"
         RC_OPERATION_NOT_SUPPORTED -> "Not Supported"
+        RC_PARAMETER_NOT_SUPPORTED -> "Value Not Supported"
+        RC_DEVICE_PROP_NOT_SUPPORTED -> "Prop Not Supported"
+        RC_STORE_FULL -> "Card Full"
+        RC_ACCESS_DENIED -> "Access Denied"
+        RC_INVALID_CODE_FORMAT -> "Invalid Format"
         RC_DEVICE_BUSY -> "Camera Busy"
+        RC_INVALID_PARAMETER -> "Invalid Value"
         RC_SESSION_ALREADY_OPEN -> "Session Open"
         RC_OBJECT_NOT_READY -> "Object Not Ready"
         else -> "0x${code.toString(16).uppercase()}"
     }
 }
+

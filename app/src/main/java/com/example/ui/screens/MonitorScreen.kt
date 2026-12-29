@@ -5,15 +5,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -24,16 +27,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,10 +45,13 @@ import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Camera
 import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ColorLens
-import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.FilterTiltShift
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MovieFilter
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -64,6 +68,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -74,21 +79,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -98,37 +106,57 @@ import com.example.cinema.CinemaScopes
 import com.example.cinema.ImageFlipMode
 import com.example.cinema.LutEngine
 import com.example.cinema.ScopeMode
+import com.example.cinema.ScopeSize
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.foundation.layout.BoxWithConstraints
+import com.example.cinema.rememberHorizonLevelState
 import com.example.data.GridOverlayMode
 import com.example.data.MonitorPreferences
 import com.example.model.ActiveDial
 import com.example.model.CameraUiState
 import com.example.model.ConnectionStatus
+import com.example.model.QuickSettingsTab
+import com.example.ui.components.BatteryStatusPill
+import com.example.ui.components.BrightnessBoostPill
 import com.example.ui.components.CinemaFrameGuidesOverlay
 import com.example.ui.components.CinemaScopeCard
 import com.example.ui.components.CinemaToolsTray
-import com.example.ui.components.CompactToolChip
-import com.example.ui.components.ExposureReadoutButton
 import com.example.ui.components.FalseColorLegendBar
+import com.example.ui.components.FloatingParameterDialTray
 import com.example.ui.components.LiveHistogramOverlay
+import com.example.ui.components.RotaryWheelPanel
+import com.example.ui.components.VerticalModeTogglePill
+import com.example.ui.components.VerticalMonitorLayout
+import com.example.ui.components.detectTwoFingerPinch
+import com.example.ui.components.mergeOptions
 import com.example.ui.components.LutControlTray
+import com.example.ui.components.MonitorBarReadout
+import com.example.ui.components.MonitorBarToolPill
+import com.example.ui.components.RightRailActionButton
 import com.example.ui.components.SplitCompareBadge
 import com.example.ui.components.StatusPill
 import com.example.ui.components.ViewfinderGuidesOverlay
-import com.example.ui.theme.AnodizedSurface
 import com.example.ui.theme.ControlHousing
+import com.example.ui.theme.DeckSurface
+import com.example.ui.theme.DeepGlassScrim
+import com.example.ui.theme.DrawerGlass
 import com.example.ui.theme.EtchedSilver
 import com.example.ui.theme.ExposureAmber
 import com.example.ui.theme.FocusGreen
 import com.example.ui.theme.HairlineBorder
 import com.example.ui.theme.JetBrainsMonoFontFamily
-import com.example.ui.theme.MachinedDeck
 import com.example.ui.theme.MatteObsidian
 import com.example.ui.theme.OpticalCyan
 import com.example.ui.theme.OpticalWhite
 import com.example.ui.theme.TallyCrimson
-import com.example.usb.CanonEosConstants
 import kotlinx.coroutines.delay
 
+/**
+ * Professional zero-scroll, landscape-locked external field monitor.
+ * Keeps ~80% of the screen dedicated to the fixed live preview with
+ * razor-thin floating telemetry, a 48dp bottom exposure/tool strip,
+ * a 60dp right-hand camera trigger rail, and floating glass drawers.
+ */
 @Composable
 fun MonitorScreen(
     uiState: CameraUiState,
@@ -137,25 +165,54 @@ fun MonitorScreen(
     onConnectFirst: () -> Unit,
     onOpenLinkScreen: () -> Unit,
     onToggleLiveView: () -> Unit,
+    onRestartLiveView: () -> Unit,
     onSelectDial: (ActiveDial) -> Unit,
+    onSelectQuickTab: (QuickSettingsTab) -> Unit,
+    onSelectDialMode: (com.example.usb.EosRpDialMode) -> Unit,
+    onCalibrateDialAsManual: () -> Unit,
+    onToggleDialDirection: () -> Unit,
+    onSwitchCameraMode: (Boolean) -> Unit,
+    onSetProxyBitrateMbps: (Int) -> Unit,
+    onSetProxyBakeLut: (Boolean) -> Unit,
+    onSetGyroLogEnabled: (Boolean) -> Unit,
     onSetAperture: (Int) -> Unit,
     onSetShutter: (Int) -> Unit,
     onSetIso: (Int) -> Unit,
     onSetEv: (Int) -> Unit,
     onSetWb: (Int) -> Unit,
+    onSetColorTemp: (Int) -> Unit,
+    onSetWbShiftAb: (Int) -> Unit,
+    onSetWbShiftGm: (Int) -> Unit,
+    onSetPictureStyle: (Int) -> Unit,
+    onSetColorSpace: (Int) -> Unit,
+    onSetImageFormat: (Int) -> Unit,
+    onSetMovieParam: (Int) -> Unit,
+    onSetMovieSound: (Int) -> Unit,
+    onSetAspectRatio: (Int) -> Unit,
+    onSetHighIsoNr: (Int) -> Unit,
+    onSetAutoPowerOff: (Int) -> Unit,
+    onSetDofPreview: (Boolean) -> Unit,
     onSetDrive: (Int) -> Unit,
     onSetMetering: (Int) -> Unit,
     onSetAfMode: (Int) -> Unit,
+    onSetEvfAfMode: (Int) -> Unit,
     onDriveLens: (Int) -> Unit,
+    onResyncSettings: () -> Unit,
+    onUnlockCameraControls: () -> Unit,
+    onOpenRecordedClips: () -> Unit,
     onLiveViewTap: (Float, Float) -> Unit,
     onCycleZoom: () -> Unit,
+    onPreviewPan: (Float, Float) -> Unit,
     onToggleHalfPress: () -> Unit,
     onCaptureShutter: () -> Unit,
     onToggleVideoRecord: () -> Unit,
-    onToggleProxyRecord: () -> Unit,
+    onSetProxyEnabled: (Boolean) -> Unit,
+    onSetProxyIncludeUi: (Boolean) -> Unit,
     onCycleGrid: () -> Unit,
     onCycleScope: () -> Unit,
     onSetScopeMode: (ScopeMode) -> Unit,
+    onCycleScopeSize: () -> Unit,
+    onSetScopeSize: (ScopeSize) -> Unit,
     onTogglePeaking: () -> Unit,
     onToggleZebra: () -> Unit,
     onSetZebraIre: (Int) -> Unit,
@@ -169,11 +226,16 @@ fun MonitorScreen(
     onToggleBlueOnly: () -> Unit,
     onToggleSafeZones: () -> Unit,
     onSetAspectMatte: (AspectMatte) -> Unit,
+    onCycleAspectMatte: () -> Unit,
     onSetMatteOpacity: (Float) -> Unit,
     onSetDesqueeze: (AnamorphicDesqueeze) -> Unit,
     onCycleDesqueeze: () -> Unit,
     onSetFlipMode: (ImageFlipMode) -> Unit,
     onToggleCleanHud: () -> Unit,
+    onToggleSettingsLock: () -> Unit,
+    onToggleVerticalMode: () -> Unit,
+    onCycleVerticalRotation: () -> Unit,
+    onToggleBrightnessBoost: () -> Unit,
 ) {
     val cubePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -185,13 +247,13 @@ fun MonitorScreen(
     LaunchedEffect(uiState.shutterFlashTick) {
         if (uiState.shutterFlashTick > 0) {
             flashAlpha = 0.72f
-            delay(110L)
+            delay(100L)
             flashAlpha = 0f
         }
     }
     val animatedFlash by animateFloatAsState(
         targetValue = flashAlpha,
-        animationSpec = spring(stiffness = 900f),
+        animationSpec = spring(stiffness = 950f),
         label = "shutter_flash",
     )
 
@@ -199,11 +261,11 @@ fun MonitorScreen(
     val activeLutName = uiState.availableLuts.find { it.id == preferences.selectedLutId }?.name
     val splitActive = lutActive && preferences.lutSplitCompare && !preferences.showFalseColor && !preferences.showBlueOnly
 
-    val sourceAspect = remember(uiState.liveViewBitmap, uiState.params.shootingModeCode) {
+    val sourceAspect = remember(uiState.liveViewBitmap, uiState.params.isVideoMode) {
         val bmp = uiState.liveViewBitmap
         if (bmp != null && bmp.height > 0) {
             (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(1.33f, 1.85f)
-        } else if (uiState.params.shootingModeCode == 0x14) {
+        } else if (uiState.params.isVideoMode) {
             16f / 9f
         } else {
             1.5f
@@ -213,666 +275,1000 @@ fun MonitorScreen(
         preferences.anamorphicDesqueeze.outputAspect(sourceAspect)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MatteObsidian)
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        TopTelemetryBar(
+    val tallyColor = when {
+        uiState.isRecordingVideo || uiState.isRecordingHdmi -> TallyCrimson
+        uiState.isRecordingProxy -> ExposureAmber
+        else -> Color.Transparent
+    }
+
+    if (preferences.verticalMode) {
+        VerticalMonitorLayout(
             uiState = uiState,
             preferences = preferences,
-            activeLutName = if (lutActive) activeLutName else null,
-            onOpenLink = onOpenLinkScreen,
+            activeLutName = activeLutName,
+            lutActive = lutActive,
+            splitActive = splitActive,
+            sourceAspect = sourceAspect,
+            effectiveAspect = effectiveAspect,
+            animatedFlash = animatedFlash,
+            onOpenCubePicker = { cubePickerLauncher.launch(arrayOf("*/*")) },
+            onScanUsb = onScanUsb,
+            onConnectFirst = onConnectFirst,
+            onOpenLinkScreen = onOpenLinkScreen,
             onToggleLiveView = onToggleLiveView,
-        )
-
-        // Viewfinder Canvas Container (dynamically scales for Anamorphic De-Squeeze)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 760.dp)
-                .padding(horizontal = 12.dp)
-                .aspectRatio(effectiveAspect)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color.Black)
-                .border(
-                    width = if (uiState.isRecordingVideo || uiState.hdmiRecordingActive) 2.5.dp else 1.dp,
-                    color = if (uiState.isRecordingVideo || uiState.hdmiRecordingActive) TallyCrimson else HairlineBorder,
-                    shape = RoundedCornerShape(14.dp),
-                ),
-        ) {
-            val frame = uiState.displayBitmap ?: uiState.liveViewBitmap
-            if (uiState.isConnected && frame != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = preferences.flipMode.scaleX
-                            scaleY = preferences.flipMode.scaleY
-                        }
-                        .pointerInput(splitActive, preferences.flipMode) {
-                            detectTapGestures { offset ->
-                                if (size.width > 0 && size.height > 0) {
-                                    var nx = (offset.x / size.width).coerceIn(0f, 1f)
-                                    var ny = (offset.y / size.height).coerceIn(0f, 1f)
-                                    if (preferences.flipMode.scaleX < 0f) nx = 1f - nx
-                                    if (preferences.flipMode.scaleY < 0f) ny = 1f - ny
-                                    onLiveViewTap(nx, ny)
-                                }
-                            }
-                        }
-                        .then(
-                            if (splitActive) {
-                                Modifier.pointerInput(Unit) {
-                                    detectHorizontalDragGestures { change, _ ->
-                                        change.consume()
-                                        if (size.width > 0) {
-                                            onSetLutSplitPos(change.position.x / size.width)
-                                        }
-                                    }
-                                }
-                            } else Modifier
-                        ),
-                ) {
-                    Image(
-                        bitmap = frame.asImageBitmap(),
-                        contentDescription = "Canon EOS RP Live View Feed",
-                        contentScale = if (preferences.anamorphicDesqueeze == AnamorphicDesqueeze.OFF) ContentScale.Crop else ContentScale.FillBounds,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    val overlayMask = uiState.overlayMaskBitmap
-                    if (overlayMask != null && (preferences.showFocusPeaking || preferences.showZebra) && !preferences.showFalseColor) {
-                        Image(
-                            bitmap = overlayMask.asImageBitmap(),
-                            contentDescription = null,
-                            contentScale = if (preferences.anamorphicDesqueeze == AnamorphicDesqueeze.OFF) ContentScale.Crop else ContentScale.FillBounds,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                }
-
-                // Cinema Frame Mattes, Safe Zones & Split Compare Wipe
-                CinemaFrameGuidesOverlay(
-                    aspectMatte = preferences.aspectMatte,
-                    matteOpacity = preferences.matteOpacity,
-                    showSafeZones = preferences.showSafeZones && !uiState.cleanHudMode,
-                    splitCompareActive = splitActive,
-                    splitPosition = uiState.lutSplitPosition,
-                    modifier = Modifier.fillMaxSize(),
-                )
-
-                if (!uiState.cleanHudMode) {
-                    ViewfinderGuidesOverlay(
-                        gridMode = preferences.gridMode,
-                        showLevelLine = preferences.showLevelLine,
-                        afX = uiState.afReticleX,
-                        afY = uiState.afReticleY,
-                        afConfirmed = uiState.afConfirmed,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
-                    // Top-left live indicator + Timecode + LUT badge
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusPill(
-                            label = if (uiState.isRecordingVideo) {
-                                "REC ${CinemaScopes.formatTimecode(uiState.recordingElapsedSec)}"
-                            } else {
-                                "LV ${uiState.liveViewFps.toInt()} FPS"
-                            },
-                            dotColor = if (uiState.isRecordingVideo) TallyCrimson else FocusGreen,
-                        )
-                        if (preferences.showFalseColor) {
-                            StatusPill(label = "FALSE COLOR", dotColor = TallyCrimson)
-                        } else if (preferences.showBlueOnly) {
-                            StatusPill(label = "BLUE-ONLY", dotColor = OpticalCyan)
-                        } else if (lutActive && activeLutName != null) {
-                            StatusPill(label = "LUT $activeLutName", dotColor = ExposureAmber)
-                        }
-                        if (preferences.anamorphicDesqueeze != AnamorphicDesqueeze.OFF) {
-                            StatusPill(
-                                label = "DESQ ${preferences.anamorphicDesqueeze.label} • ${preferences.anamorphicDesqueeze.aspectLabel(sourceAspect)}",
-                                dotColor = ExposureAmber,
-                            )
-                        }
-                        if (preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE) {
-                            StatusPill(
-                                label = if (preferences.usbControlOnlyMode) "HDMI • USB CTL" else "HDMI",
-                                dotColor = if (uiState.hdmiCaptureActive) FocusGreen else OpticalCyan,
-                            )
-                        }
-                        if (uiState.hdmiRecordingActive) {
-                            StatusPill(
-                                label = "HDMI REC ${CinemaScopes.formatTimecode(uiState.hdmiRecordingElapsedSec)}",
-                                dotColor = TallyCrimson,
-                            )
-                        }
-                        if (uiState.isRecordingProxy) {
-                            StatusPill(
-                                label = "PROXY ${CinemaScopes.formatTimecode(uiState.proxyElapsedSec)} • ${uiState.proxyFrameCount}f",
-                                dotColor = ExposureAmber,
-                            )
-                        }
-                        if (uiState.liveViewZoom > 1) {
-                            StatusPill(label = "${uiState.liveViewZoom}x", dotColor = ExposureAmber)
-                        }
-                    }
-
-                    if (splitActive) {
-                        SplitCompareBadge(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(10.dp),
-                        )
-                    }
-
-                    // Bottom-left False Color IRE Legend
-                    if (preferences.showFalseColor) {
-                        FalseColorLegendBar(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(10.dp),
-                        )
-                    }
-
-                    // Bottom-right Scopes (Histogram / Waveform / RGB Parade / Vectorscope)
-                    when (preferences.scopeMode) {
-                        ScopeMode.HISTOGRAM -> LiveHistogramOverlay(
-                            data = uiState.histogram,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .width(126.dp)
-                                .padding(10.dp),
-                        )
-                        ScopeMode.WAVEFORM, ScopeMode.PARADE, ScopeMode.VECTORSCOPE -> CinemaScopeCard(
-                            scopeMode = preferences.scopeMode,
-                            scopeBitmap = uiState.scopeBitmap,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .width(if (preferences.scopeMode == ScopeMode.VECTORSCOPE) 104.dp else 148.dp)
-                                .padding(10.dp),
-                        )
-                        ScopeMode.NONE -> Unit
-                    }
-                }
-            } else {
-                DisconnectedViewfinderHub(
+            onRestartLiveView = onRestartLiveView,
+            onSelectDial = onSelectDial,
+            onSelectQuickTab = onSelectQuickTab,
+            onSelectDialMode = onSelectDialMode,
+            onCalibrateDialAsManual = onCalibrateDialAsManual,
+            onToggleDialDirection = onToggleDialDirection,
+            onSwitchCameraMode = onSwitchCameraMode,
+            onSetProxyBitrateMbps = onSetProxyBitrateMbps,
+            onSetProxyBakeLut = onSetProxyBakeLut,
+            onSetGyroLogEnabled = onSetGyroLogEnabled,
+            onSetAperture = onSetAperture,
+            onSetShutter = onSetShutter,
+            onSetIso = onSetIso,
+            onSetEv = onSetEv,
+            onSetWb = onSetWb,
+            onSetColorTemp = onSetColorTemp,
+            onSetWbShiftAb = onSetWbShiftAb,
+            onSetWbShiftGm = onSetWbShiftGm,
+            onSetPictureStyle = onSetPictureStyle,
+            onSetColorSpace = onSetColorSpace,
+            onSetImageFormat = onSetImageFormat,
+            onSetMovieParam = onSetMovieParam,
+            onSetMovieSound = onSetMovieSound,
+            onSetAspectRatio = onSetAspectRatio,
+            onSetHighIsoNr = onSetHighIsoNr,
+            onSetAutoPowerOff = onSetAutoPowerOff,
+            onSetDofPreview = onSetDofPreview,
+            onSetDrive = onSetDrive,
+            onSetMetering = onSetMetering,
+            onSetAfMode = onSetAfMode,
+            onSetEvfAfMode = onSetEvfAfMode,
+            onDriveLens = onDriveLens,
+            onResyncSettings = onResyncSettings,
+            onUnlockCameraControls = onUnlockCameraControls,
+            onOpenRecordedClips = onOpenRecordedClips,
+            onLiveViewTap = onLiveViewTap,
+            onCycleZoom = onCycleZoom,
+            onPreviewPan = onPreviewPan,
+            onToggleHalfPress = onToggleHalfPress,
+            onCaptureShutter = onCaptureShutter,
+            onToggleVideoRecord = onToggleVideoRecord,
+            onSetProxyEnabled = onSetProxyEnabled,
+            onSetProxyIncludeUi = onSetProxyIncludeUi,
+            onCycleGrid = onCycleGrid,
+            onCycleScope = onCycleScope,
+            onSetScopeMode = onSetScopeMode,
+            onCycleScopeSize = onCycleScopeSize,
+            onSetScopeSize = onSetScopeSize,
+            onTogglePeaking = onTogglePeaking,
+            onToggleZebra = onToggleZebra,
+            onSetZebraIre = onSetZebraIre,
+            onSelectLut = onSelectLut,
+            onSetLutIntensity = onSetLutIntensity,
+            onToggleLutSplit = onToggleLutSplit,
+            onSetLutSplitPos = onSetLutSplitPos,
+            onDeleteCustomLut = onDeleteCustomLut,
+            onToggleFalseColor = onToggleFalseColor,
+            onToggleBlueOnly = onToggleBlueOnly,
+            onToggleSafeZones = onToggleSafeZones,
+            onSetAspectMatte = onSetAspectMatte,
+            onCycleAspectMatte = onCycleAspectMatte,
+            onSetMatteOpacity = onSetMatteOpacity,
+            onSetDesqueeze = onSetDesqueeze,
+            onCycleDesqueeze = onCycleDesqueeze,
+            onSetFlipMode = onSetFlipMode,
+            onToggleCleanHud = onToggleCleanHud,
+            onToggleSettingsLock = onToggleSettingsLock,
+            onToggleVerticalMode = onToggleVerticalMode,
+            onCycleVerticalRotation = onCycleVerticalRotation,
+            onToggleBrightnessBoost = onToggleBrightnessBoost,
+            renderDisconnectedStage = {
+                FixedDisconnectedStage(
                     status = uiState.connectionStatus,
                     deviceCount = uiState.detectedDevices.size,
                     hasCompatibleDevice = uiState.detectedDevices.any { it.isPtpCompatible || it.isCanon },
                     liveViewActive = uiState.liveViewActive,
+                    cleanHud = true, // VerticalTopBar already renders chrome above
+                    settingsLocked = uiState.settingsLocked,
                     onScanUsb = onScanUsb,
                     onConnectFirst = onConnectFirst,
-                    onToggleLiveView = onToggleLiveView,
+                    onToggleLiveView = if (uiState.liveViewActive) onRestartLiveView else onToggleLiveView,
+                    onOpenLink = onOpenLinkScreen,
+                    onToggleCleanHud = onToggleCleanHud,
+                    onToggleSettingsLock = onToggleSettingsLock,
+                    onToggleVerticalMode = onToggleVerticalMode,
                 )
-            }
+            },
+            renderSettingsLockPill = {
+                SettingsLockPill(
+                    locked = uiState.settingsLocked,
+                    onToggle = onToggleSettingsLock,
+                )
+            },
+        )
+        return
+    }
 
-            if (animatedFlash > 0.01f) {
+    val horizontalCaps = remember(uiState.params, uiState.runtimeCapabilities) {
+        com.example.usb.EosRpCapabilities.forParamsAndCaps(uiState.params, uiState.runtimeCapabilities)
+    }
+    val isHorizontalWheelDial = uiState.activeDial in setOf(
+        ActiveDial.SHUTTER,
+        ActiveDial.APERTURE,
+        ActiveDial.ISO,
+        ActiveDial.EV,
+        ActiveDial.WB,
+    )
+    val isMultiControlDrawer = uiState.activeDial in setOf(
+        ActiveDial.LUT,
+        ActiveDial.CINEMA,
+        ActiveDial.FOCUS,
+        ActiveDial.QUICK,
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        // MAIN STAGE: Edge Rotary Wheels + Unobstructed Preview + Slim 48dp Bottom Bar
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color.Black),
+            ) {
+                // LEFT OUTER END: WB Preset Mode wheel (only when WB dial is active)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !uiState.cleanHudMode && uiState.activeDial == ActiveDial.WB,
+                    enter = fadeIn() + slideInHorizontally { -it },
+                    exit = fadeOut() + slideOutHorizontally { -it },
+                ) {
+                    val isKelvinActive = uiState.params.whiteBalanceCode == 0x09
+                    RotaryWheelPanel(
+                        title = if (isKelvinActive) "WB · K" else "WB MODE",
+                        options = mergeOptions(
+                            com.example.usb.CanonEosConstants.WHITE_BALANCE_OPTIONS,
+                            uiState.params.availableWhiteBalances,
+                        ) { com.example.usb.CanonEosConstants.formatWhiteBalance(it) },
+                        selectedCode = uiState.params.whiteBalanceCode,
+                        lockedReason = horizontalCaps.whiteBalance.lockReason,
+                        onSelect = onSetWb,
+                        onClose = { onSelectDial(ActiveDial.WB) },
+                        accentColor = if (isKelvinActive) OpticalCyan else ExposureAmber,
+                        testTag = "horiz_wb_mode_wheel",
+                    )
+                }
+
+                // Fixed Preview Viewport (never covered by exposure or WB wheels)
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .alpha(animatedFlash)
-                        .background(Color.White)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Cinema Assist & Overlay Tool Strip
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 760.dp)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            CompactToolChip(
-                label = if (lutActive && activeLutName != null) activeLutName else "LUT",
-                icon = Icons.Rounded.ColorLens,
-                active = lutActive || uiState.activeDial == ActiveDial.LUT,
-                activeColor = TallyCrimson,
-                testTag = "chip_lut",
-                onClick = { onSelectDial(ActiveDial.LUT) },
-            )
-            CompactToolChip(
-                label = "Cinema",
-                icon = Icons.Rounded.MovieFilter,
-                active = uiState.activeDial == ActiveDial.CINEMA ||
-                    preferences.aspectMatte != AspectMatte.NONE ||
-                    preferences.anamorphicDesqueeze != AnamorphicDesqueeze.OFF ||
-                    preferences.showSafeZones,
-                activeColor = OpticalCyan,
-                testTag = "chip_cinema_tools",
-                onClick = { onSelectDial(ActiveDial.CINEMA) },
-            )
-            CompactToolChip(
-                label = if (preferences.anamorphicDesqueeze == AnamorphicDesqueeze.OFF) {
-                    "De-Sqz"
-                } else {
-                    "Ana ${preferences.anamorphicDesqueeze.label}"
-                },
-                icon = Icons.Rounded.AspectRatio,
-                active = preferences.anamorphicDesqueeze != AnamorphicDesqueeze.OFF,
-                activeColor = ExposureAmber,
-                testTag = "chip_desqueeze",
-                onClick = onCycleDesqueeze,
-            )
-            CompactToolChip(
-                label = if (uiState.isRecordingProxy) "Stop Proxy" else "Proxy MP4",
-                icon = if (uiState.isRecordingProxy) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
-                active = uiState.isRecordingProxy,
-                activeColor = ExposureAmber,
-                testTag = "chip_proxy_rec",
-                onClick = onToggleProxyRecord,
-            )
-            CompactToolChip(
-                label = "Scope: ${preferences.scopeMode.label}",
-                icon = Icons.Rounded.AutoGraph,
-                active = preferences.scopeMode != ScopeMode.NONE,
-                activeColor = FocusGreen,
-                testTag = "chip_scope_cycle",
-                onClick = onCycleScope,
-            )
-            CompactToolChip(
-                label = "FC",
-                icon = Icons.Rounded.Thermostat,
-                active = preferences.showFalseColor,
-                activeColor = TallyCrimson,
-                testTag = "chip_false_color",
-                onClick = onToggleFalseColor,
-            )
-            CompactToolChip(
-                label = "Peak",
-                icon = Icons.Rounded.FilterTiltShift,
-                active = preferences.showFocusPeaking,
-                activeColor = TallyCrimson,
-                testTag = "chip_peaking",
-                onClick = onTogglePeaking,
-            )
-            CompactToolChip(
-                label = "Zebra ${preferences.zebraIreThreshold}%",
-                icon = Icons.Rounded.WbSunny,
-                active = preferences.showZebra,
-                testTag = "chip_zebra",
-                onClick = onToggleZebra,
-            )
-            CompactToolChip(
-                label = preferences.gridMode.label,
-                icon = Icons.Rounded.GridOn,
-                active = preferences.gridMode != GridOverlayMode.NONE,
-                testTag = "chip_grid",
-                onClick = onCycleGrid,
-            )
-            CompactToolChip(
-                label = "${uiState.liveViewZoom}x",
-                icon = Icons.Rounded.ZoomIn,
-                active = uiState.liveViewZoom > 1,
-                testTag = "chip_zoom",
-                onClick = onCycleZoom,
-            )
-            CompactToolChip(
-                label = if (uiState.cleanHudMode) "HUD Off" else "Clean",
-                icon = if (uiState.cleanHudMode) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                active = uiState.cleanHudMode,
-                activeColor = OpticalCyan,
-                testTag = "chip_clean_hud",
-                onClick = onToggleCleanHud,
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Precision Exposure & Cinema Control Deck
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 760.dp)
-                .padding(horizontal = 12.dp),
-            shape = RoundedCornerShape(16.dp),
-            color = AnodizedSurface,
-            border = BorderStroke(1.dp, HairlineBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(Color.Black)
+                        .then(
+                            if (tallyColor != Color.Transparent) {
+                                Modifier.border(2.5.dp, tallyColor)
+                            } else {
+                                Modifier
+                            }
+                        ),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    ExposureReadoutButton(
-                        caption = "Tv",
-                        value = uiState.params.shutterLabel,
-                        selected = uiState.activeDial == ActiveDial.SHUTTER,
-                        enabled = uiState.isConnected,
-                        testTag = "dial_shutter",
-                        modifier = Modifier.weight(1.15f),
-                        onClick = { onSelectDial(ActiveDial.SHUTTER) },
+                val frame = uiState.displayBitmap ?: uiState.liveViewBitmap
+                if (uiState.isConnected && frame != null) {
+                    val horizonState by rememberHorizonLevelState(
+                        enabled = preferences.showLevelLine && !uiState.cleanHudMode,
                     )
-                    ExposureReadoutButton(
-                        caption = "Av",
-                        value = uiState.params.apertureLabel,
-                        selected = uiState.activeDial == ActiveDial.APERTURE,
-                        enabled = uiState.isConnected,
-                        testTag = "dial_aperture",
-                        modifier = Modifier.weight(1f),
-                        onClick = { onSelectDial(ActiveDial.APERTURE) },
-                    )
-                    ExposureReadoutButton(
-                        caption = "ISO",
-                        value = uiState.params.isoLabel,
-                        selected = uiState.activeDial == ActiveDial.ISO,
-                        enabled = uiState.isConnected,
-                        testTag = "dial_iso",
-                        modifier = Modifier.weight(1f),
-                        onClick = { onSelectDial(ActiveDial.ISO) },
-                    )
-                    ExposureReadoutButton(
-                        caption = "EV",
-                        value = uiState.params.evLabel,
-                        selected = uiState.activeDial == ActiveDial.EV,
-                        enabled = uiState.isConnected,
-                        testTag = "dial_ev",
-                        modifier = Modifier.weight(0.95f),
-                        onClick = { onSelectDial(ActiveDial.EV) },
-                    )
-                    ExposureReadoutButton(
-                        caption = "WB",
-                        value = uiState.params.wbLabel.take(4),
-                        selected = uiState.activeDial == ActiveDial.WB,
-                        enabled = uiState.isConnected,
-                        testTag = "dial_wb",
-                        modifier = Modifier.weight(0.9f),
-                        onClick = { onSelectDial(ActiveDial.WB) },
-                    )
-                }
-
-                // Expandable Tactile Dial / LUT / Cinema Drawer
-                AnimatedVisibility(
-                    visible = uiState.activeDial != ActiveDial.NONE,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut(),
-                ) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = MatteObsidian,
-                        border = BorderStroke(1.dp, HairlineBorder),
-                    ) {
-                        when (uiState.activeDial) {
-                            ActiveDial.LUT -> LutControlTray(
-                                availableLuts = uiState.availableLuts,
-                                preferences = preferences,
-                                onSelectLut = onSelectLut,
-                                onSetIntensity = onSetLutIntensity,
-                                onToggleSplitCompare = onToggleLutSplit,
-                                onImportCube = { cubePickerLauncher.launch(arrayOf("*/*")) },
-                                onDeleteCustomLut = onDeleteCustomLut,
-                            )
-                            ActiveDial.CINEMA -> CinemaToolsTray(
-                                preferences = preferences,
-                                onSetScopeMode = onSetScopeMode,
-                                onToggleFalseColor = onToggleFalseColor,
-                                onToggleBlueOnly = onToggleBlueOnly,
-                                onToggleSafeZones = onToggleSafeZones,
-                                onSetAspectMatte = onSetAspectMatte,
-                                onSetMatteOpacity = onSetMatteOpacity,
-                                onSetDesqueeze = onSetDesqueeze,
-                                onSetFlipMode = onSetFlipMode,
-                                onSetZebraIre = onSetZebraIre,
-                            )
-                            else -> ParameterDialTray(
-                                uiState = uiState,
-                                onSetAperture = onSetAperture,
-                                onSetShutter = onSetShutter,
-                                onSetIso = onSetIso,
-                                onSetEv = onSetEv,
-                                onSetWb = onSetWb,
-                                onSetDrive = onSetDrive,
-                                onSetMetering = onSetMetering,
-                                onSetAfMode = onSetAfMode,
-                                onDriveLens = onDriveLens,
-                            )
-                        }
+                    var pinchZoom by remember { mutableFloatStateOf(1f) }
+                    var pinchPanX by remember { mutableFloatStateOf(0f) }
+                    var pinchPanY by remember { mutableFloatStateOf(0f) }
+                    LaunchedEffect(uiState.liveViewZoom) {
+                        pinchZoom = 1f
+                        pinchPanX = 0f
+                        pinchPanY = 0f
                     }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Surface(
+                    val baseDigitalZoom = if (!uiState.hardwareZoomActive && uiState.liveViewZoom > 1) {
+                        uiState.liveViewZoom.toFloat()
+                    } else {
+                        1f
+                    }
+                    val targetDigitalZoom = (baseDigitalZoom * pinchZoom).coerceIn(1f, 10f)
+                    // Exact de-squeezed aspect container centered cleanly inside fixed viewport
+                    Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("btn_focus_drive")
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelectDial(ActiveDial.FOCUS) },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (uiState.activeDial == ActiveDial.FOCUS) ExposureAmber.copy(alpha = 0.16f) else MachinedDeck,
-                        border = BorderStroke(1.dp, if (uiState.activeDial == ActiveDial.FOCUS) ExposureAmber else HairlineBorder),
+                            .fillMaxSize()
+                            .padding(horizontal = 2.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CenterFocusStrong,
-                                contentDescription = "Manual Focus Drive",
-                                modifier = Modifier.size(16.dp),
-                                tint = if (uiState.activeDial == ActiveDial.FOCUS) ExposureAmber else EtchedSilver,
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "MF Drive",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (uiState.activeDial == ActiveDial.FOCUS) ExposureAmber else OpticalWhite,
-                            )
-                        }
-                    }
+                        val digitalZoomScale by animateFloatAsState(
+                            targetValue = targetDigitalZoom,
+                            animationSpec = spring(dampingRatio = 0.92f, stiffness = 460f),
+                            label = "preview_digital_zoom",
+                        )
+                        val isDigitallyZoomed = targetDigitalZoom > 1.02f
+                        val effectivePanX = (uiState.previewPanX + pinchPanX).coerceIn(-1f, 1f)
+                        val effectivePanY = (uiState.previewPanY + pinchPanY).coerceIn(-1f, 1f)
+                        val latestZoomScale by rememberUpdatedState(digitalZoomScale)
+                        val latestPanX by rememberUpdatedState(effectivePanX)
+                        val latestPanY by rememberUpdatedState(effectivePanY)
+                        val latestFlip by rememberUpdatedState(preferences.flipMode)
+                        val latestTap by rememberUpdatedState(onLiveViewTap)
+                        val latestPan by rememberUpdatedState(onPreviewPan)
+                        val latestSplitPos by rememberUpdatedState(onSetLutSplitPos)
+                        val latestCycleZoom by rememberUpdatedState(onCycleZoom)
 
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("btn_quick_menu")
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelectDial(ActiveDial.QUICK) },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (uiState.activeDial == ActiveDial.QUICK) ExposureAmber.copy(alpha = 0.16f) else MachinedDeck,
-                        border = BorderStroke(1.dp, if (uiState.activeDial == ActiveDial.QUICK) ExposureAmber else HairlineBorder),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = "Drive, AF and Metering",
-                                modifier = Modifier.size(16.dp),
-                                tint = if (uiState.activeDial == ActiveDial.QUICK) ExposureAmber else EtchedSilver,
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "${uiState.params.afLabel} • ${uiState.params.driveLabel}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (uiState.activeDial == ActiveDial.QUICK) ExposureAmber else OpticalWhite,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-
-                // Shutter, Half-Press AF, and Movie Record Trigger Bar
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp, bottom = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Surface(
+                        BoxWithConstraints(
                             modifier = Modifier
-                                .testTag("btn_half_press_af")
-                                .size(54.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onToggleHalfPress),
-                            shape = CircleShape,
-                            color = if (uiState.isHalfPressed) FocusGreen.copy(alpha = 0.22f) else ControlHousing,
-                            border = BorderStroke(
-                                width = if (uiState.isHalfPressed) 2.dp else 1.dp,
-                                color = if (uiState.isHalfPressed) FocusGreen else HairlineBorder,
-                            ),
+                                .aspectRatio(effectiveAspect, matchHeightConstraintsFirst = true)
+                                .fillMaxSize()
+                                .clipToBounds()
+                                .detectTwoFingerPinch { zoomChange, panDx, panDy, vw, vh ->
+                                    val nextZ = (pinchZoom * zoomChange).coerceIn(1f, 8f)
+                                    pinchZoom = nextZ
+                                    if (nextZ <= 1.02f) {
+                                        pinchZoom = 1f
+                                        pinchPanX = 0f
+                                        pinchPanY = 0f
+                                    } else {
+                                        val maxPx = (vw * (nextZ - 1f)) / 2f
+                                        val maxPy = (vh * (nextZ - 1f)) / 2f
+                                        if (maxPx > 1f) pinchPanX = (pinchPanX + panDx / maxPx).coerceIn(-1f, 1f)
+                                        if (maxPy > 1f) pinchPanY = (pinchPanY + panDy / maxPy).coerceIn(-1f, 1f)
+                                    }
+                                }
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            if (pinchZoom > 1.05f) {
+                                                pinchZoom = 1f
+                                                pinchPanX = 0f
+                                                pinchPanY = 0f
+                                            } else if (uiState.liveViewZoom > 1) {
+                                                latestCycleZoom()
+                                            } else {
+                                                pinchZoom = 2.5f
+                                            }
+                                        },
+                                        onTap = { offset ->
+                                            if (size.width > 0 && size.height > 0) {
+                                                val rawX = (offset.x / size.width).coerceIn(0f, 1f)
+                                                val rawY = (offset.y / size.height).coerceIn(0f, 1f)
+                                                val z = latestZoomScale
+                                                val sx = if (z > 1.01f) {
+                                                    ((rawX - 0.5f - latestPanX * (z - 1f) / 2f) / z + 0.5f).coerceIn(0.05f, 0.95f)
+                                                } else rawX
+                                                val sy = if (z > 1.01f) {
+                                                    ((rawY - 0.5f - latestPanY * (z - 1f) / 2f) / z + 0.5f).coerceIn(0.05f, 0.95f)
+                                                } else rawY
+                                                latestTap(sx, sy)
+                                            }
+                                        },
+                                    )
+                                }
+                                .then(
+                                    if (splitActive) {
+                                        Modifier.pointerInput(Unit) {
+                                            detectHorizontalDragGestures { change, _ ->
+                                                change.consume()
+                                                if (size.width > 0) {
+                                                    val raw = (change.position.x / size.width).coerceIn(0.05f, 0.95f)
+                                                    val mapped = if (latestFlip.scaleX < 0f) 1f - raw else raw
+                                                    latestSplitPos(mapped)
+                                                }
+                                            }
+                                        }
+                                    } else if (isDigitallyZoomed) {
+                                        // Stable key so dragging never restarts mid-gesture
+                                        Modifier.pointerInput(isDigitallyZoomed) {
+                                            detectDragGestures { change, dragAmount ->
+                                                change.consume()
+                                                val z = latestZoomScale
+                                                val maxPanX = (size.width * (z - 1f)) / 2f
+                                                val maxPanY = (size.height * (z - 1f)) / 2f
+                                                if (maxPanX > 1f && maxPanY > 1f) {
+                                                    val dx = dragAmount.x / maxPanX
+                                                    val dy = dragAmount.y / maxPanY
+                                                    if (pinchZoom > 1.02f) {
+                                                        pinchPanX = (pinchPanX + dx).coerceIn(-1f, 1f)
+                                                        pinchPanY = (pinchPanY + dy).coerceIn(-1f, 1f)
+                                                    } else {
+                                                        latestPan(dx, dy)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else Modifier
+                                ),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "AF",
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    color = if (uiState.isHalfPressed) FocusGreen else OpticalWhite,
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        val z = digitalZoomScale
+                                        val maxPanX = (size.width * (z - 1f)) / 2f
+                                        val maxPanY = (size.height * (z - 1f)) / 2f
+                                        scaleX = preferences.flipMode.scaleX * z
+                                        scaleY = preferences.flipMode.scaleY * z
+                                        translationX = if (z > 1.01f) effectivePanX * maxPanX else 0f
+                                        translationY = if (z > 1.01f) effectivePanY * maxPanY else 0f
+                                    },
+                            ) {
+                                Image(
+                                    bitmap = frame.asImageBitmap(),
+                                    contentDescription = "${uiState.displayCameraName} Live View Feed",
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                val overlayMask = uiState.overlayMaskBitmap
+                                if (overlayMask != null && (preferences.showFocusPeaking || preferences.showZebra) && !preferences.showFalseColor) {
+                                    Image(
+                                        bitmap = overlayMask.asImageBitmap(),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.FillBounds,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+
+                            CinemaFrameGuidesOverlay(
+                                aspectMatte = preferences.aspectMatte,
+                                matteOpacity = preferences.matteOpacity,
+                                showSafeZones = preferences.showSafeZones && !uiState.cleanHudMode,
+                                splitCompareActive = splitActive,
+                                splitPosition = if (preferences.flipMode.scaleX < 0f) 1f - uiState.lutSplitPosition else uiState.lutSplitPosition,
+                                showGuideLabel = !uiState.cleanHudMode,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+
+                            if (!uiState.cleanHudMode) {
+                                // Map AF reticle into zoomed viewfinder coordinates so it stays locked onto the subject
+                                val mappedAfX = if (digitalZoomScale > 1.01f) {
+                                    0.5f + (uiState.afReticleX - 0.5f) * digitalZoomScale + effectivePanX * (digitalZoomScale - 1f) / 2f
+                                } else {
+                                    uiState.afReticleX
+                                }
+                                val mappedAfY = if (digitalZoomScale > 1.01f) {
+                                    0.5f + (uiState.afReticleY - 0.5f) * digitalZoomScale + effectivePanY * (digitalZoomScale - 1f) / 2f
+                                } else {
+                                    uiState.afReticleY
+                                }
+                                ViewfinderGuidesOverlay(
+                                    gridMode = preferences.gridMode,
+                                    showLevelLine = preferences.showLevelLine,
+                                    afX = mappedAfX,
+                                    afY = mappedAfY,
+                                    afConfirmed = uiState.afConfirmed,
+                                    horizonState = horizonState,
+                                    modifier = Modifier.fillMaxSize(),
                                 )
                             }
                         }
-                        Text(
-                            text = if (uiState.isHalfPressed) "Locked" else "Half-Press",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = EtchedSilver,
+                    }
+
+                    // Compact pinch-zoom reset pill
+                    if (!uiState.cleanHudMode && pinchZoom > 1.05f) {
+                        StatusPill(
+                            label = String.format("%.1fx · 2× tap", targetDigitalZoom),
+                            dotColor = ExposureAmber,
+                            onClick = {
+                                pinchZoom = 1f
+                                pinchPanX = 0f
+                                pinchPanY = 0f
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp),
                         )
                     }
 
+                    // Minimal Floating Top Telemetry HUD
+                    if (!uiState.cleanHudMode) {
+                        FloatingTopHud(
+                            uiState = uiState,
+                            preferences = preferences,
+                            activeLutName = if (lutActive) activeLutName else null,
+                            sourceAspect = sourceAspect,
+                            onOpenLink = onOpenLinkScreen,
+                            onOpenSettings = { onSelectDial(ActiveDial.QUICK) },
+                            onOpenClips = onOpenRecordedClips,
+                            onCycleZoom = onCycleZoom,
+                            onCycleAspectMatte = onCycleAspectMatte,
+                            onToggleLiveView = onToggleLiveView,
+                            onToggleCleanHud = onToggleCleanHud,
+                            onToggleSettingsLock = onToggleSettingsLock,
+                            onToggleVerticalMode = onToggleVerticalMode,
+                            onToggleBrightnessBoost = onToggleBrightnessBoost,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+
+                        if (splitActive) {
+                            SplitCompareBadge(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 42.dp, end = 8.dp),
+                            )
+                        }
+
+                        if (preferences.showFalseColor) {
+                            FalseColorLegendBar(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(8.dp),
+                            )
+                        }
+
+                        when (preferences.scopeMode) {
+                            ScopeMode.HISTOGRAM -> LiveHistogramOverlay(
+                                data = uiState.histogram,
+                                scopeSize = preferences.scopeSize,
+                                onCycleSize = onCycleScopeSize,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .width(preferences.scopeSize.histWidthDp.dp)
+                                    .padding(8.dp),
+                            )
+                            ScopeMode.WAVEFORM, ScopeMode.PARADE, ScopeMode.VECTORSCOPE -> CinemaScopeCard(
+                                scopeMode = preferences.scopeMode,
+                                scopeSize = preferences.scopeSize,
+                                scopeBitmap = uiState.scopeBitmap,
+                                onCycleSize = onCycleScopeSize,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .width(
+                                        if (preferences.scopeMode == ScopeMode.VECTORSCOPE) {
+                                            preferences.scopeSize.vectorDp.dp
+                                        } else {
+                                            preferences.scopeSize.waveWidthDp.dp
+                                        }
+                                    )
+                                    .padding(8.dp),
+                            )
+                            ScopeMode.NONE -> Unit
+                        }
+                    }
+                } else {
+                    FixedDisconnectedStage(
+                        status = uiState.connectionStatus,
+                        deviceCount = uiState.detectedDevices.size,
+                        hasCompatibleDevice = uiState.detectedDevices.any { it.isPtpCompatible || it.isCanon },
+                        liveViewActive = uiState.liveViewActive,
+                        cleanHud = uiState.cleanHudMode,
+                        settingsLocked = uiState.settingsLocked,
+                        onScanUsb = onScanUsb,
+                        onConnectFirst = onConnectFirst,
+                        onToggleLiveView = if (uiState.liveViewActive) onRestartLiveView else onToggleLiveView,
+                        onOpenLink = onOpenLinkScreen,
+                        onToggleCleanHud = onToggleCleanHud,
+                        onToggleSettingsLock = onToggleSettingsLock,
+                        onToggleVerticalMode = onToggleVerticalMode,
+                    )
+                }
+
+                // Clean HUD Restore Pill (pure monitor tap-to-restore)
+                if (uiState.cleanHudMode) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onToggleCleanHud)
+                            .testTag("btn_restore_hud"),
+                        shape = RoundedCornerShape(50),
+                        color = DeepGlassScrim,
+                        border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Visibility, contentDescription = "Show HUD", tint = OpticalWhite, modifier = Modifier.size(14.dp))
+                            Text("HUD", style = MaterialTheme.typography.labelSmall, color = OpticalWhite)
+                        }
+                    }
+                }
+
+                // Floating Glass Drawer (only multi-control panels: LUT / Cine / MF / SET)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !uiState.cleanHudMode && isMultiControlDrawer,
+                    enter = slideInVertically { it / 2 } + fadeIn(),
+                    exit = slideOutVertically { it / 2 } + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 248.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = DrawerGlass,
+                        border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 36.dp)
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                when (uiState.activeDial) {
+                                    ActiveDial.LUT -> LutControlTray(
+                                        availableLuts = uiState.availableLuts,
+                                        preferences = preferences,
+                                        onSelectLut = onSelectLut,
+                                        onSetIntensity = onSetLutIntensity,
+                                        onToggleSplitCompare = onToggleLutSplit,
+                                        onImportCube = { cubePickerLauncher.launch(arrayOf("*/*")) },
+                                        onDeleteCustomLut = onDeleteCustomLut,
+                                    )
+                                    ActiveDial.CINEMA -> CinemaToolsTray(
+                                        preferences = preferences,
+                                        onSetScopeMode = onSetScopeMode,
+                                        onSetScopeSize = onSetScopeSize,
+                                        onToggleFalseColor = onToggleFalseColor,
+                                        onToggleBlueOnly = onToggleBlueOnly,
+                                        onToggleSafeZones = onToggleSafeZones,
+                                        onSetAspectMatte = onSetAspectMatte,
+                                        onSetMatteOpacity = onSetMatteOpacity,
+                                        onSetDesqueeze = onSetDesqueeze,
+                                        onSetFlipMode = onSetFlipMode,
+                                        onSetZebraIre = onSetZebraIre,
+                                    )
+                                    else -> FloatingParameterDialTray(
+                                        uiState = uiState,
+                                        preferences = preferences,
+                                        onSelectQuickTab = onSelectQuickTab,
+                                        onSelectDialMode = onSelectDialMode,
+                                        onCalibrateDialAsManual = onCalibrateDialAsManual,
+                                        onToggleDialDirection = onToggleDialDirection,
+                                        onSwitchCameraMode = onSwitchCameraMode,
+                                        onSetProxyEnabled = onSetProxyEnabled,
+                                        onSetProxyIncludeUi = onSetProxyIncludeUi,
+                                        onSetProxyBitrateMbps = onSetProxyBitrateMbps,
+                                        onSetProxyBakeLut = onSetProxyBakeLut,
+                                        onSetGyroLogEnabled = onSetGyroLogEnabled,
+                                        onSetAperture = onSetAperture,
+                                        onSetShutter = onSetShutter,
+                                        onSetIso = onSetIso,
+                                        onSetEv = onSetEv,
+                                        onSetWb = onSetWb,
+                                        onSetColorTemp = onSetColorTemp,
+                                        onSetWbShiftAb = onSetWbShiftAb,
+                                        onSetWbShiftGm = onSetWbShiftGm,
+                                        onSetPictureStyle = onSetPictureStyle,
+                                        onSetColorSpace = onSetColorSpace,
+                                        onSetImageFormat = onSetImageFormat,
+                                        onSetMovieParam = onSetMovieParam,
+                                        onSetMovieSound = onSetMovieSound,
+                                        onSetAspectRatio = onSetAspectRatio,
+                                        onSetHighIsoNr = onSetHighIsoNr,
+                                        onSetAutoPowerOff = onSetAutoPowerOff,
+                                        onSetDofPreview = onSetDofPreview,
+                                        onSetDrive = onSetDrive,
+                                        onSetMetering = onSetMetering,
+                                        onSetAfMode = onSetAfMode,
+                                        onSetEvfAfMode = onSetEvfAfMode,
+                                        onDriveLens = onDriveLens,
+                                        onResyncSettings = onResyncSettings,
+                                        onUnlockCameraControls = onUnlockCameraControls,
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { onSelectDial(uiState.activeDial) },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .testTag("btn_close_drawer"),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close Panel", tint = EtchedSilver, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+
+                // Mechanical shutter blackout flash
+                if (animatedFlash > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(animatedFlash)
+                            .background(Color.White)
+                    )
+                }
+                } // End Preview Viewport Box
+
+                // RIGHT OUTER END: Tv / Av / ISO / EV wheel, or KELVIN wheel when WB is active
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !uiState.cleanHudMode && isHorizontalWheelDial,
+                    enter = fadeIn() + slideInHorizontally { it },
+                    exit = fadeOut() + slideOutHorizontally { it },
+                ) {
+                    when (uiState.activeDial) {
+                        ActiveDial.SHUTTER -> RotaryWheelPanel(
+                            title = "Tv",
+                            options = com.example.usb.EosRpCapabilities.filterShuttersForModeAndCaps(
+                                mode = horizontalCaps.dialMode,
+                                options = mergeOptions(
+                                    com.example.usb.CanonEosConstants.SHUTTER_OPTIONS,
+                                    uiState.params.availableShutters,
+                                ) { com.example.usb.CanonEosConstants.formatShutter(it) },
+                                runtimeCaps = uiState.runtimeCapabilities,
+                            ),
+                            selectedCode = uiState.params.shutterCode,
+                            lockedReason = horizontalCaps.shutter.lockReason,
+                            onSelect = onSetShutter,
+                            onClose = { onSelectDial(ActiveDial.SHUTTER) },
+                            testTag = "horiz_shutter_wheel",
+                        )
+                        ActiveDial.APERTURE -> RotaryWheelPanel(
+                            title = "Av",
+                            options = mergeOptions(
+                                com.example.usb.CanonEosConstants.APERTURE_OPTIONS,
+                                uiState.params.availableApertures,
+                            ) { com.example.usb.CanonEosConstants.formatAperture(it) },
+                            selectedCode = uiState.params.apertureCode,
+                            lockedReason = horizontalCaps.aperture.lockReason,
+                            onSelect = onSetAperture,
+                            onClose = { onSelectDial(ActiveDial.APERTURE) },
+                            testTag = "horiz_aperture_wheel",
+                        )
+                        ActiveDial.ISO -> RotaryWheelPanel(
+                            title = "ISO",
+                            options = com.example.usb.EosRpCapabilities.filterIsosForCaps(
+                                options = mergeOptions(
+                                    com.example.usb.CanonEosConstants.ISO_OPTIONS,
+                                    uiState.params.availableIsos,
+                                ) { com.example.usb.CanonEosConstants.formatIso(it) },
+                                runtimeCaps = uiState.runtimeCapabilities,
+                            ),
+                            selectedCode = uiState.params.isoCode,
+                            lockedReason = horizontalCaps.iso.lockReason,
+                            onSelect = onSetIso,
+                            onClose = { onSelectDial(ActiveDial.ISO) },
+                            testTag = "horiz_iso_wheel",
+                        )
+                        ActiveDial.EV -> RotaryWheelPanel(
+                            title = "EV",
+                            options = com.example.usb.CanonEosConstants.EXPOSURE_COMP_OPTIONS,
+                            selectedCode = uiState.params.evCode and 0xFF,
+                            lockedReason = horizontalCaps.exposureComp.lockReason,
+                            onSelect = onSetEv,
+                            onClose = { onSelectDial(ActiveDial.EV) },
+                            testTag = "horiz_ev_wheel",
+                        )
+                        ActiveDial.WB -> RotaryWheelPanel(
+                            title = "KELVIN",
+                            options = com.example.usb.CanonEosConstants.COLOR_TEMP_OPTIONS,
+                            selectedCode = uiState.params.colorTempKelvin,
+                            lockedReason = horizontalCaps.colorTempKelvin.lockReason,
+                            onSelect = onSetColorTemp,
+                            onClose = { onSelectDial(ActiveDial.WB) },
+                            accentColor = OpticalCyan,
+                            testTag = "horiz_kelvin_wheel",
+                        )
+                        else -> Unit
+                    }
+                }
+            } // End Edge Wheels + Preview Row
+
+            // Razor-Thin 48dp Bottom Exposure & Cinema Tool Strip
+            if (!uiState.cleanHudMode) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    color = Color(0xFF0E1013),
+                    border = BorderStroke(1.dp, HairlineBorder.copy(alpha = 0.5f)),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val modeCaps = remember(uiState.params, uiState.runtimeCapabilities) {
+                            com.example.usb.EosRpCapabilities.forParamsAndCaps(uiState.params, uiState.runtimeCapabilities)
+                        }
+                        val isGlobalLocked = uiState.settingsLocked
+                        // Primary exposure readouts (dimmed with lock badge when camera mode or HOLD lock prevents adjustment)
+                        MonitorBarReadout("Tv", uiState.params.shutterLabel, uiState.activeDial == ActiveDial.SHUTTER, uiState.isConnected, locked = isGlobalLocked || !modeCaps.shutter.enabled, testTag = "dial_shutter") { onSelectDial(ActiveDial.SHUTTER) }
+                        MonitorBarReadout("Av", uiState.params.apertureLabel, uiState.activeDial == ActiveDial.APERTURE, uiState.isConnected, locked = isGlobalLocked || !modeCaps.aperture.enabled, testTag = "dial_aperture") { onSelectDial(ActiveDial.APERTURE) }
+                        MonitorBarReadout("ISO", uiState.params.isoLabel, uiState.activeDial == ActiveDial.ISO, uiState.isConnected, locked = isGlobalLocked || !modeCaps.iso.enabled, testTag = "dial_iso") { onSelectDial(ActiveDial.ISO) }
+                        MonitorBarReadout("EV", uiState.params.evLabel, uiState.activeDial == ActiveDial.EV, uiState.isConnected, locked = isGlobalLocked || !modeCaps.exposureComp.enabled, testTag = "dial_ev") { onSelectDial(ActiveDial.EV) }
+                        MonitorBarReadout("WB", uiState.params.wbLabel.take(4), uiState.activeDial == ActiveDial.WB, uiState.isConnected, locked = isGlobalLocked || !modeCaps.whiteBalance.enabled, testTag = "dial_wb") { onSelectDial(ActiveDial.WB) }
+
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 5.dp)
+                                .width(1.dp)
+                                .height(24.dp)
+                                .background(HairlineBorder)
+                        )
+
+                        // Minimal cinema tool pills (only this strip scrolls if narrow)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            MonitorBarToolPill(
+                                label = if (lutActive && activeLutName != null) activeLutName.take(8) else "LUT",
+                                active = lutActive || uiState.activeDial == ActiveDial.LUT,
+                                activeColor = TallyCrimson,
+                                testTag = "chip_lut",
+                                icon = Icons.Rounded.ColorLens,
+                                onClick = { onSelectDial(ActiveDial.LUT) },
+                            )
+                            MonitorBarToolPill(
+                                label = "Cine",
+                                active = uiState.activeDial == ActiveDial.CINEMA || preferences.aspectMatte != AspectMatte.NONE || preferences.showSafeZones,
+                                activeColor = OpticalCyan,
+                                testTag = "chip_cinema_tools",
+                                icon = Icons.Rounded.MovieFilter,
+                                onClick = { onSelectDial(ActiveDial.CINEMA) },
+                            )
+                            MonitorBarToolPill(
+                                label = if (preferences.aspectMatte == AspectMatte.NONE) "Ratio" else preferences.aspectMatte.label,
+                                active = preferences.aspectMatte != AspectMatte.NONE,
+                                activeColor = OpticalCyan,
+                                testTag = "chip_aspect_guide",
+                                icon = Icons.Rounded.CropFree,
+                                onClick = onCycleAspectMatte,
+                            )
+                            MonitorBarToolPill(
+                                label = if (preferences.anamorphicDesqueeze == AnamorphicDesqueeze.OFF) "Ana" else preferences.anamorphicDesqueeze.label,
+                                active = preferences.anamorphicDesqueeze != AnamorphicDesqueeze.OFF,
+                                activeColor = ExposureAmber,
+                                testTag = "chip_desqueeze",
+                                icon = Icons.Rounded.AspectRatio,
+                                onClick = onCycleDesqueeze,
+                            )
+                            MonitorBarToolPill(
+                                label = preferences.scopeMode.label,
+                                active = preferences.scopeMode != ScopeMode.NONE,
+                                activeColor = FocusGreen,
+                                testTag = "chip_scope_cycle",
+                                icon = Icons.Rounded.AutoGraph,
+                                onClick = onCycleScope,
+                            )
+                            MonitorBarToolPill(
+                                label = "FC",
+                                active = preferences.showFalseColor,
+                                activeColor = TallyCrimson,
+                                testTag = "chip_false_color",
+                                icon = Icons.Rounded.Thermostat,
+                                onClick = onToggleFalseColor,
+                            )
+                            MonitorBarToolPill(
+                                label = "Peak",
+                                active = preferences.showFocusPeaking,
+                                activeColor = TallyCrimson,
+                                testTag = "chip_peaking",
+                                icon = Icons.Rounded.FilterTiltShift,
+                                onClick = onTogglePeaking,
+                            )
+                            MonitorBarToolPill(
+                                label = "Z${preferences.zebraIreThreshold}",
+                                active = preferences.showZebra,
+                                activeColor = ExposureAmber,
+                                testTag = "chip_zebra",
+                                icon = Icons.Rounded.WbSunny,
+                                onClick = onToggleZebra,
+                            )
+                            MonitorBarToolPill(
+                                label = preferences.gridMode.label,
+                                active = preferences.gridMode != GridOverlayMode.NONE,
+                                activeColor = ExposureAmber,
+                                testTag = "chip_grid",
+                                icon = Icons.Rounded.GridOn,
+                                onClick = onCycleGrid,
+                            )
+                            MonitorBarToolPill(
+                                label = "MF",
+                                active = uiState.activeDial == ActiveDial.FOCUS,
+                                activeColor = ExposureAmber,
+                                testTag = "btn_focus_drive",
+                                icon = if (uiState.settingsLocked) Icons.Rounded.Lock else Icons.Rounded.CenterFocusStrong,
+                                onClick = { onSelectDial(ActiveDial.FOCUS) },
+                            )
+                            MonitorBarToolPill(
+                                label = "${uiState.liveViewZoom}x",
+                                active = uiState.liveViewZoom > 1,
+                                activeColor = ExposureAmber,
+                                testTag = "chip_zoom",
+                                icon = Icons.Rounded.ZoomIn,
+                                onClick = onCycleZoom,
+                            )
+                            MonitorBarToolPill(
+                                label = if (uiState.settingsLocked) "LOCK" else "SET",
+                                active = uiState.settingsLocked || uiState.activeDial == ActiveDial.QUICK,
+                                activeColor = ExposureAmber,
+                                testTag = "btn_quick_menu",
+                                icon = if (uiState.settingsLocked) Icons.Rounded.Lock else Icons.Rounded.Tune,
+                                onClick = { onSelectDial(ActiveDial.QUICK) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // FAR-RIGHT SLIM 62dp CAMERA TRIGGER RAIL (Fixed tactile vertical deck)
+        if (!uiState.cleanHudMode) {
+            Surface(
+                modifier = Modifier
+                    .width(62.dp)
+                    .fillMaxHeight(),
+                color = Color(0xFF0E1013),
+                border = BorderStroke(1.dp, HairlineBorder.copy(alpha = 0.5f)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    RightRailActionButton(
+                        label = if (uiState.isHalfPressed) "LOCK" else "AF",
+                        active = uiState.isHalfPressed,
+                        activeColor = FocusGreen,
+                        testTag = "btn_half_press_af",
+                        onClick = onToggleHalfPress,
+                    ) {
+                        Text(
+                            text = "AF",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = if (uiState.isHalfPressed) FocusGreen else OpticalWhite,
+                        )
+                    }
+
+                    val railCaps = remember(uiState.params, uiState.runtimeCapabilities) {
+                        com.example.usb.EosRpCapabilities.forParamsAndCaps(uiState.params, uiState.runtimeCapabilities)
+                    }
+                    // Tactile Primary Shutter Button (disabled in Movie mode — cameras cannot capture stills there)
                     Column(
+                        modifier = Modifier.alpha(if (railCaps.canCaptureStill) 1f else 0.35f),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Box(
                             modifier = Modifier
                                 .testTag("btn_shutter")
-                                .size(78.dp)
+                                .size(52.dp)
                                 .clip(CircleShape)
-                                .border(
-                                    width = 3.dp,
-                                    color = if (uiState.isConnected) OpticalWhite else HairlineBorder,
-                                    shape = CircleShape,
-                                )
+                                .border(2.dp, if (uiState.isConnected && railCaps.canCaptureStill) OpticalWhite else HairlineBorder, CircleShape)
                                 .clickable(onClick = onCaptureShutter)
-                                .padding(6.dp),
+                                .padding(4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(
-                                        color = if (uiState.isConnected) TallyCrimson else ControlHousing,
-                                        shape = CircleShape,
-                                    ),
+                                    .background(if (uiState.isConnected && railCaps.canCaptureStill) TallyCrimson else ControlHousing, CircleShape),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 if (uiState.isCapturing) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(26.dp),
-                                        color = OpticalWhite,
-                                        strokeWidth = 2.5.dp,
-                                    )
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = OpticalWhite, strokeWidth = 2.dp)
                                 } else {
                                     Icon(
                                         imageVector = Icons.Rounded.Camera,
-                                        contentDescription = "Capture Shutter",
-                                        tint = if (uiState.isConnected) OpticalWhite else EtchedSilver,
-                                        modifier = Modifier.size(30.dp),
+                                        contentDescription = if (railCaps.canCaptureStill) "Capture Shutter" else "Still shutter disabled in Movie mode",
+                                        tint = if (uiState.isConnected && railCaps.canCaptureStill) OpticalWhite else EtchedSilver,
+                                        modifier = Modifier.size(20.dp),
                                     )
                                 }
                             }
                         }
                         Text(
-                            text = "SHUTTER",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (uiState.isConnected) OpticalWhite else EtchedSilver,
+                            text = if (railCaps.canCaptureStill) "SHOT" else "N/A",
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = EtchedSilver,
                         )
                     }
 
+                    val anyRec = uiState.isRecordingVideo || uiState.isRecordingProxy || uiState.isRecordingHdmi
+                    val hdmiReady = preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE && uiState.hdmiPreviewActive
+                    val recCanRun = anyRec || hdmiReady || railCaps.canRecordCameraMovie || preferences.proxyEnabled
+                    val recLabel = when {
+                        anyRec -> "STOP"
+                        hdmiReady && preferences.syncCameraSdRec && railCaps.canRecordCameraMovie -> "HDMI+SD"
+                        hdmiReady -> "HDMI"
+                        railCaps.canRecordCameraMovie && preferences.proxyEnabled && preferences.proxyIncludeUi -> "REC+UI"
+                        railCaps.canRecordCameraMovie && preferences.proxyEnabled -> "REC+P"
+                        railCaps.canRecordCameraMovie -> "REC"
+                        preferences.proxyEnabled && preferences.proxyIncludeUi -> "UI REC"
+                        preferences.proxyEnabled -> "PRX"
+                        else -> "MOVIE"
+                    }
+                    Box(modifier = Modifier.alpha(if (recCanRun) 1f else 0.35f)) {
+                        RightRailActionButton(
+                            label = recLabel,
+                            active = anyRec,
+                            activeColor = if (uiState.isRecordingVideo || uiState.isRecordingHdmi) TallyCrimson else ExposureAmber,
+                            testTag = "btn_movie_record",
+                            onClick = onToggleVideoRecord,
+                        ) {
+                            Icon(
+                                imageVector = if (anyRec) Icons.Rounded.Stop else Icons.Rounded.Videocam,
+                                contentDescription = if (anyRec) "Stop Recording" else "Start Recording",
+                                tint = when {
+                                    uiState.isRecordingVideo || uiState.isRecordingHdmi -> TallyCrimson
+                                    uiState.isRecordingProxy -> ExposureAmber
+                                    hdmiReady -> TallyCrimson
+                                    !railCaps.canRecordCameraMovie && preferences.proxyEnabled -> ExposureAmber
+                                    !recCanRun -> EtchedSilver
+                                    preferences.proxyEnabled -> ExposureAmber
+                                    else -> OpticalWhite
+                                },
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+
+                    // Compact Proxy enable toggle switch (starts/stops with REC)
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Surface(
                             modifier = Modifier
-                                .testTag("btn_proxy_record")
-                                .size(54.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onToggleProxyRecord),
-                            shape = CircleShape,
-                            color = if (uiState.isRecordingProxy) ExposureAmber.copy(alpha = 0.24f) else ControlHousing,
+                                .testTag("switch_proxy_enable")
+                                .minimumInteractiveComponentSize()
+                                .height(26.dp)
+                                .width(46.dp)
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onSetProxyEnabled(!preferences.proxyEnabled) },
+                            shape = RoundedCornerShape(50),
+                            color = if (preferences.proxyEnabled) ExposureAmber.copy(alpha = 0.25f) else ControlHousing,
                             border = BorderStroke(
-                                width = if (uiState.isRecordingProxy) 2.dp else 1.dp,
-                                color = if (uiState.isRecordingProxy) ExposureAmber else HairlineBorder,
+                                1.2.dp,
+                                if (preferences.proxyEnabled) ExposureAmber else HairlineBorder,
                             ),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (uiState.isRecordingProxy) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
-                                    contentDescription = if (uiState.isRecordingProxy) "Stop Proxy MP4" else "Record Proxy MP4 to Phone",
-                                    tint = if (uiState.isRecordingProxy) ExposureAmber else OpticalWhite,
-                                    modifier = Modifier.size(22.dp),
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 3.dp),
+                                contentAlignment = if (preferences.proxyEnabled) Alignment.CenterEnd else Alignment.CenterStart,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .background(
+                                            color = if (preferences.proxyEnabled) ExposureAmber else EtchedSilver.copy(alpha = 0.65f),
+                                            shape = CircleShape,
+                                        ),
                                 )
                             }
                         }
                         Text(
-                            text = if (uiState.isRecordingProxy) "Stop" else "Proxy",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (uiState.isRecordingProxy) ExposureAmber else EtchedSilver,
-                        )
-                    }
-
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Surface(
-                            modifier = Modifier
-                                .testTag("btn_movie_record")
-                                .size(54.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onToggleVideoRecord),
-                            shape = CircleShape,
-                            color = if (uiState.isRecordingVideo) TallyCrimson.copy(alpha = 0.25f) else ControlHousing,
-                            border = BorderStroke(
-                                width = if (uiState.isRecordingVideo) 2.dp else 1.dp,
-                                color = if (uiState.isRecordingVideo) TallyCrimson else HairlineBorder,
-                            ),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (uiState.isRecordingVideo) Icons.Rounded.Stop else Icons.Rounded.Videocam,
-                                    contentDescription = if (uiState.isRecordingVideo) "Stop Recording" else "Start Video Recording",
-                                    tint = if (uiState.isRecordingVideo) TallyCrimson else OpticalWhite,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                        }
-                        Text(
-                            text = if (uiState.isRecordingVideo) "Stop" else "SD Rec",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (uiState.isRecordingVideo) TallyCrimson else EtchedSilver,
+                            text = if (preferences.proxyEnabled) "PRX ON" else "PRX",
+                            fontSize = 8.5.sp,
+                            fontWeight = if (preferences.proxyEnabled) FontWeight.Bold else FontWeight.Medium,
+                            color = if (preferences.proxyEnabled) ExposureAmber else EtchedSilver,
+                            maxLines = 1,
                         )
                     }
                 }
@@ -882,135 +1278,180 @@ fun MonitorScreen(
 }
 
 @Composable
-private fun TopTelemetryBar(
+private fun FloatingTopHud(
     uiState: CameraUiState,
     preferences: MonitorPreferences,
     activeLutName: String?,
+    sourceAspect: Float,
     onOpenLink: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenClips: () -> Unit,
+    onCycleZoom: () -> Unit,
+    onCycleAspectMatte: () -> Unit,
     onToggleLiveView: () -> Unit,
+    onToggleCleanHud: () -> Unit,
+    onToggleSettingsLock: () -> Unit,
+    onToggleVerticalMode: () -> Unit,
+    onToggleBrightnessBoost: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val (statusLabel, dotColor) = when (val s = uiState.connectionStatus) {
-        is ConnectionStatus.Connected -> s.model.ifBlank { "EOS RP" } to FocusGreen
-        is ConnectionStatus.Connecting -> "Linking..." to ExposureAmber
-        is ConnectionStatus.PermissionPending -> "Allow USB" to ExposureAmber
-        is ConnectionStatus.Error -> "USB Error" to TallyCrimson
-        ConnectionStatus.Disconnected -> "No Camera" to TallyCrimson
+        is ConnectionStatus.Connected -> s.profile.shortBadge.ifBlank { s.model } to FocusGreen
+        is ConnectionStatus.Connecting -> "LINKING" to ExposureAmber
+        is ConnectionStatus.PermissionPending -> "ALLOW USB" to ExposureAmber
+        is ConnectionStatus.Error -> "ERROR" to TallyCrimson
+        ConnectionStatus.Disconnected -> "NO LINK" to TallyCrimson
     }
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .widthIn(max = 760.dp)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+        modifier = modifier,
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
             StatusPill(
                 label = statusLabel,
                 dotColor = dotColor,
                 modifier = Modifier.testTag("pill_usb_status"),
                 onClick = onOpenLink,
             )
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = ControlHousing,
-                border = BorderStroke(1.dp, HairlineBorder),
-            ) {
-                Text(
-                    text = uiState.params.shootingModeLabel,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    color = ExposureAmber,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            StatusPill(
+                label = if (uiState.params.isVideoMode) "VID ${uiState.params.shootingModeLabel}" else "PHO ${uiState.params.shootingModeLabel}",
+                dotColor = if (uiState.params.isVideoMode) TallyCrimson else OpticalCyan,
+                onClick = onOpenSettings,
+            )
+            StatusPill(
+                label = if (uiState.params.isVideoMode) {
+                    uiState.params.movieParamLabel
+                } else {
+                    "PS ${uiState.params.pictureStyleShortLabel}"
+                },
+                dotColor = OpticalCyan,
+                onClick = onOpenSettings,
+            )
+            if (uiState.isRecordingVideo) {
+                StatusPill(
+                    label = "REC ${CinemaScopes.formatTimecode(uiState.recordingElapsedSec)}",
+                    dotColor = TallyCrimson,
                 )
             }
-            if (activeLutName != null) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = TallyCrimson.copy(alpha = 0.2f),
-                    border = BorderStroke(1.dp, TallyCrimson.copy(alpha = 0.6f)),
-                ) {
-                    Text(
-                        text = activeLutName,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontSize = 10.sp,
-                        color = OpticalWhite,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
-                    )
-                }
+            if (uiState.isRecordingHdmi) {
+                StatusPill(
+                    label = "HDMI REC ${CinemaScopes.formatTimecode(uiState.hdmiElapsedSec)}",
+                    dotColor = TallyCrimson,
+                )
+            } else if (preferences.videoSourceMode == com.example.cinema.VideoSourceMode.HDMI_CAPTURE) {
+                StatusPill(
+                    label = if (uiState.hdmiPreviewActive) "HDMI ${uiState.hdmiFps.toInt()}p" else "HDMI STBY",
+                    dotColor = if (uiState.hdmiPreviewActive) FocusGreen else ExposureAmber,
+                    onClick = onOpenLink,
+                )
+            }
+            if (preferences.usbControlOnlyMode && uiState.isConnected) {
+                StatusPill(
+                    label = "CTRL ONLY",
+                    dotColor = OpticalCyan,
+                    onClick = onOpenLink,
+                )
+            }
+            if (uiState.isRecordingProxy) {
+                val fpsInt = if (uiState.proxyActualFps > 0f) uiState.proxyActualFps.toInt() else 24
+                val prefix = if (uiState.isRecordingUiProxy) "UI REC" else "PRX"
+                StatusPill(
+                    label = "$prefix ${CinemaScopes.formatTimecode(uiState.proxyElapsedSec)} • ${fpsInt}fps",
+                    dotColor = if (uiState.isRecordingUiProxy) OpticalCyan else ExposureAmber,
+                )
+            } else if (preferences.proxyEnabled) {
+                StatusPill(
+                    label = if (preferences.proxyIncludeUi) "UI PRX 24p" else "PRX 24p",
+                    dotColor = if (preferences.proxyIncludeUi) OpticalCyan else ExposureAmber,
+                )
+            }
+            if (uiState.isLoggingGyro) {
+                val hzInt = uiState.gyroCurrentHz.toInt()
+                StatusPill(
+                    label = if (hzInt > 0) "GYRO ${hzInt}Hz" else "GYRO ON",
+                    dotColor = OpticalCyan,
+                )
+            }
+            if (!uiState.isRecordingProxy && uiState.lastProxyRecording != null) {
+                StatusPill(
+                    label = "PLAY",
+                    dotColor = FocusGreen,
+                    modifier = Modifier.testTag("pill_play_last_clip"),
+                    onClick = onOpenClips,
+                )
+            }
+            if (preferences.showFalseColor) {
+                StatusPill(label = "FC", dotColor = TallyCrimson)
+            } else if (preferences.showBlueOnly) {
+                StatusPill(label = "BLUE", dotColor = OpticalCyan)
+            } else if (activeLutName != null) {
+                StatusPill(label = activeLutName, dotColor = TallyCrimson)
+            }
+            if (preferences.aspectMatte != AspectMatte.NONE) {
+                StatusPill(
+                    label = preferences.aspectMatte.label,
+                    dotColor = OpticalCyan,
+                    modifier = Modifier.testTag("pill_aspect_guide"),
+                    onClick = onCycleAspectMatte,
+                )
+            }
+            if (preferences.anamorphicDesqueeze != AnamorphicDesqueeze.OFF) {
+                StatusPill(
+                    label = "${preferences.anamorphicDesqueeze.label} ${preferences.anamorphicDesqueeze.aspectLabel(sourceAspect)}",
+                    dotColor = ExposureAmber,
+                )
+            }
+            if (uiState.liveViewZoom > 1) {
+                StatusPill(
+                    label = if (uiState.hardwareZoomActive) "${uiState.liveViewZoom}x HD" else "${uiState.liveViewZoom}x MAG",
+                    dotColor = ExposureAmber,
+                    onClick = onCycleZoom,
+                )
             }
         }
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (preferences.aspectMatte != AspectMatte.NONE) {
-                Text(
-                    text = preferences.aspectMatte.label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = OpticalCyan,
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (uiState.liveViewActive && uiState.isConnected) {
+                StatusPill(
+                    label = "${uiState.liveViewFps.toInt()}fps",
+                    dotColor = FocusGreen,
+                    onClick = onToggleLiveView,
                 )
+            } else if (uiState.isConnected) {
+                StatusPill(label = "LV OFF", dotColor = EtchedSilver, onClick = onToggleLiveView)
             }
             if (uiState.params.availableShots != null) {
-                Text(
-                    text = "[${uiState.params.availableShots}]",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = EtchedSilver,
-                )
+                StatusPill(label = "${uiState.params.availableShots}", dotColor = EtchedSilver)
             }
             if (uiState.params.batteryPercent != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.BatteryChargingFull,
-                        contentDescription = "Battery",
-                        tint = if (uiState.params.batteryPercent <= 15) TallyCrimson else FocusGreen,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "${uiState.params.batteryPercent}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = OpticalWhite,
-                    )
-                }
+                BatteryStatusPill(percent = uiState.params.batteryPercent)
             }
-            if (uiState.isConnected) {
-                Surface(
-                    modifier = Modifier
-                        .testTag("btn_toggle_lv")
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onToggleLiveView),
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (uiState.liveViewActive) FocusGreen.copy(alpha = 0.16f) else ControlHousing,
-                    border = BorderStroke(1.dp, if (uiState.liveViewActive) FocusGreen else HairlineBorder),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (uiState.liveViewActive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                            contentDescription = "Toggle Live View",
-                            tint = if (uiState.liveViewActive) FocusGreen else OpticalWhite,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            text = if (uiState.liveViewActive) "LV ON" else "LV OFF",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = OpticalWhite,
-                        )
-                    }
+            VerticalModeTogglePill(
+                isVertical = false,
+                onToggle = onToggleVerticalMode,
+            )
+            BrightnessBoostPill(
+                active = preferences.highBrightnessBoost,
+                onToggle = onToggleBrightnessBoost,
+            )
+            SettingsLockPill(
+                locked = uiState.settingsLocked,
+                onToggle = onToggleSettingsLock,
+            )
+            Surface(
+                modifier = Modifier
+                    .testTag("chip_clean_hud")
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onToggleCleanHud),
+                shape = RoundedCornerShape(50),
+                color = DeepGlassScrim,
+                border = BorderStroke(1.dp, HairlineBorder),
+            ) {
+                Box(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.VisibilityOff, contentDescription = "Clean Monitor Mode", tint = OpticalWhite, modifier = Modifier.size(14.dp))
                 }
             }
         }
@@ -1018,263 +1459,189 @@ private fun TopTelemetryBar(
 }
 
 @Composable
-private fun DisconnectedViewfinderHub(
+internal fun SettingsLockPill(
+    locked: Boolean,
+    onToggle: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    Surface(
+        modifier = Modifier
+            .testTag("btn_settings_lock")
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(50))
+            .clickable {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onToggle()
+            },
+        shape = RoundedCornerShape(50),
+        color = if (locked) ExposureAmber.copy(alpha = 0.24f) else DeepGlassScrim,
+        border = BorderStroke(1.dp, if (locked) ExposureAmber else HairlineBorder),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Icon(
+                imageVector = if (locked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                contentDescription = if (locked) "Unlock camera settings" else "Lock camera settings",
+                tint = if (locked) ExposureAmber else EtchedSilver,
+                modifier = Modifier.size(13.dp),
+            )
+            if (locked) {
+                Text(
+                    text = "LOCK",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = ExposureAmber,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FixedDisconnectedStage(
     status: ConnectionStatus,
     deviceCount: Int,
     hasCompatibleDevice: Boolean,
     liveViewActive: Boolean,
+    cleanHud: Boolean,
+    settingsLocked: Boolean,
     onScanUsb: () -> Unit,
     onConnectFirst: () -> Unit,
     onToggleLiveView: () -> Unit,
+    onOpenLink: () -> Unit,
+    onToggleCleanHud: () -> Unit,
+    onToggleSettingsLock: () -> Unit,
+    onToggleVerticalMode: () -> Unit,
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
         Image(
             painter = painterResource(id = R.drawable.img_usb_connect_hero_1797875129862),
-            contentDescription = "Canon EOS RP USB-C Tether Illustration",
+            contentDescription = "Canon EOS USB Tether Illustration",
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
-                .alpha(0.55f),
+                .alpha(0.5f),
         )
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        colors = listOf(Color(0x660B0C0E), Color(0xCC0B0C0E), Color(0xEE0B0C0E))
+                        colors = listOf(Color(0x55000000), Color(0x880B0C0E), Color(0xCC0B0C0E))
                     )
                 )
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
+        if (!cleanHud) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusPill(
-                    label = "USB-C PTP • 0x04A9:0x32DA",
-                    dotColor = if (hasCompatibleDevice) FocusGreen else ExposureAmber,
+                    label = "NO CAMERA • USB-C PTP",
+                    dotColor = if (hasCompatibleDevice) FocusGreen else TallyCrimson,
+                    onClick = onOpenLink,
                 )
-                if (deviceCount > 0) {
-                    StatusPill(label = "$deviceCount USB", dotColor = FocusGreen)
-                }
-            }
-
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                when (status) {
-                    is ConnectionStatus.Connecting -> {
-                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = ExposureAmber, strokeWidth = 2.5.dp)
-                        Text("Opening PTP Session with ${status.deviceName}...", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (deviceCount > 0) {
+                        StatusPill(label = "$deviceCount USB", dotColor = FocusGreen)
                     }
-                    is ConnectionStatus.PermissionPending -> {
-                        Text("Approve USB Access Prompt", style = MaterialTheme.typography.titleMedium, color = ExposureAmber)
-                        Text("Tap OK on Android's system dialog for ${status.deviceName}.", style = MaterialTheme.typography.bodySmall, color = EtchedSilver)
-                    }
-                    is ConnectionStatus.Connected -> {
-                        Text(if (liveViewActive) "Waiting for EVF frame..." else "Live View Paused", style = MaterialTheme.typography.titleMedium, color = OpticalWhite)
-                        Button(
-                            onClick = onToggleLiveView,
-                            colors = ButtonDefaults.buttonColors(containerColor = TallyCrimson),
-                            modifier = Modifier.testTag("btn_resume_lv"),
-                        ) {
-                            Text(if (liveViewActive) "Restart Live View" else "Start Live View")
-                        }
-                    }
-                    is ConnectionStatus.Error -> {
-                        Text(status.message, style = MaterialTheme.typography.titleSmall, color = TallyCrimson)
-                        Button(
-                            onClick = onScanUsb,
-                            colors = ButtonDefaults.buttonColors(containerColor = TallyCrimson),
-                            modifier = Modifier.testTag("btn_retry_scan"),
-                        ) { Text("Scan USB-C") }
-                    }
-                    ConnectionStatus.Disconnected -> {
-                        Text("Connect Canon EOS RP via USB-C", style = MaterialTheme.typography.titleMedium, color = OpticalWhite)
-                        Text("Use a data-capable USB-C cable with Wi-Fi disabled on the camera.", style = MaterialTheme.typography.bodySmall, color = EtchedSilver)
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(
-                                onClick = onConnectFirst,
-                                enabled = hasCompatibleDevice,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = TallyCrimson,
-                                    disabledContainerColor = ControlHousing,
-                                ),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                                modifier = Modifier.testTag("btn_connect_camera"),
-                            ) {
-                                Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Connect")
-                            }
-                            OutlinedButton(
-                                onClick = onScanUsb,
-                                border = BorderStroke(1.dp, HairlineBorder),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                                modifier = Modifier.testTag("btn_scan_usb"),
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = OpticalWhite)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Scan Bus", color = OpticalWhite)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ParameterDialTray(
-    uiState: CameraUiState,
-    onSetAperture: (Int) -> Unit,
-    onSetShutter: (Int) -> Unit,
-    onSetIso: (Int) -> Unit,
-    onSetEv: (Int) -> Unit,
-    onSetWb: (Int) -> Unit,
-    onSetDrive: (Int) -> Unit,
-    onSetMetering: (Int) -> Unit,
-    onSetAfMode: (Int) -> Unit,
-    onDriveLens: (Int) -> Unit,
-) {
-    when (uiState.activeDial) {
-        ActiveDial.APERTURE -> DialOptionsRow(
-            title = "Aperture",
-            options = CanonEosConstants.APERTURE_OPTIONS.let { all ->
-                val allowed = uiState.params.availableApertures
-                if (allowed.isNotEmpty()) all.filter { it.code in allowed }.ifEmpty { all } else all
-            },
-            selectedCode = uiState.params.apertureCode,
-            onSelect = onSetAperture,
-        )
-        ActiveDial.SHUTTER -> DialOptionsRow(
-            title = "Shutter Speed",
-            options = CanonEosConstants.SHUTTER_OPTIONS.let { all ->
-                val allowed = uiState.params.availableShutters
-                if (allowed.isNotEmpty()) all.filter { it.code in allowed }.ifEmpty { all } else all
-            },
-            selectedCode = uiState.params.shutterCode,
-            onSelect = onSetShutter,
-        )
-        ActiveDial.ISO -> DialOptionsRow(
-            title = "ISO Sensitivity",
-            options = CanonEosConstants.ISO_OPTIONS.let { all ->
-                val allowed = uiState.params.availableIsos
-                if (allowed.isNotEmpty()) all.filter { it.code in allowed }.ifEmpty { all } else all
-            },
-            selectedCode = uiState.params.isoCode,
-            onSelect = onSetIso,
-        )
-        ActiveDial.EV -> DialOptionsRow(
-            title = "Exposure Compensation",
-            options = CanonEosConstants.EXPOSURE_COMP_OPTIONS,
-            selectedCode = uiState.params.evCode and 0xFF,
-            onSelect = onSetEv,
-        )
-        ActiveDial.WB -> DialOptionsRow(
-            title = "White Balance",
-            options = CanonEosConstants.WHITE_BALANCE_OPTIONS,
-            selectedCode = uiState.params.whiteBalanceCode,
-            onSelect = onSetWb,
-        )
-        ActiveDial.FOCUS -> {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Electronic Focus Drive (Near / Far Steps)", style = MaterialTheme.typography.labelMedium, color = EtchedSilver)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val steps = listOf(
-                        "<<<" to CanonEosConstants.LENS_NEAR_3,
-                        "<<" to CanonEosConstants.LENS_NEAR_2,
-                        "<" to CanonEosConstants.LENS_NEAR_1,
-                        ">" to CanonEosConstants.LENS_FAR_1,
-                        ">>" to CanonEosConstants.LENS_FAR_2,
-                        ">>>" to CanonEosConstants.LENS_FAR_3,
+                    VerticalModeTogglePill(
+                        isVertical = false,
+                        onToggle = onToggleVerticalMode,
                     )
-                    steps.forEach { (label, code) ->
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onDriveLens(code) },
-                            shape = RoundedCornerShape(8.dp),
-                            color = ControlHousing,
-                            border = BorderStroke(1.dp, HairlineBorder),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = label,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (uiState.isConnected) OpticalWhite else EtchedSilver,
-                                    fontSize = 13.sp,
-                                )
-                            }
+                    SettingsLockPill(
+                        locked = settingsLocked,
+                        onToggle = onToggleSettingsLock,
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .testTag("chip_clean_hud")
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onToggleCleanHud),
+                        shape = RoundedCornerShape(50),
+                        color = DeepGlassScrim,
+                        border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                        Box(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.VisibilityOff, contentDescription = "Clean Monitor Mode", tint = OpticalWhite, modifier = Modifier.size(14.dp))
                         }
                     }
                 }
             }
         }
-        ActiveDial.QUICK -> {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                DialOptionsRow("AF Mode", CanonEosConstants.AF_MODE_OPTIONS, uiState.params.afModeCode, onSetAfMode, padded = false)
-                DialOptionsRow("Drive Mode", CanonEosConstants.DRIVE_MODE_OPTIONS, uiState.params.driveModeCode, onSetDrive, padded = false)
-                DialOptionsRow("Metering", CanonEosConstants.METERING_MODE_OPTIONS, uiState.params.meteringModeCode, onSetMetering, padded = false)
-            }
-        }
-        else -> Unit
-    }
-}
 
-@Composable
-private fun DialOptionsRow(
-    title: String,
-    options: List<CanonEosConstants.EnumOption>,
-    selectedCode: Int,
-    onSelect: (Int) -> Unit,
-    padded: Boolean = true,
-) {
-    val listState = rememberLazyListState()
-    LaunchedEffect(selectedCode, options) {
-        val idx = options.indexOfFirst { it.code == selectedCode }
-        if (idx >= 0) listState.scrollToItem((idx - 2).coerceAtLeast(0))
-    }
-    Column(
-        modifier = if (padded) Modifier.padding(10.dp) else Modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(title, style = MaterialTheme.typography.labelMedium, color = EtchedSilver)
-        LazyRow(state = listState, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(options, key = { it.code }) { option ->
-                val selected = option.code == selectedCode
-                Surface(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onSelect(option.code) },
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (selected) ExposureAmber.copy(alpha = 0.2f) else ControlHousing,
-                    border = BorderStroke(1.dp, if (selected) ExposureAmber else HairlineBorder),
-                ) {
-                    Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = option.label,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            fontSize = 13.sp,
-                            color = if (selected) ExposureAmber else OpticalWhite,
-                        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            when (status) {
+                is ConnectionStatus.Connecting -> {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), color = ExposureAmber, strokeWidth = 2.5.dp)
+                    Text("Connecting ${status.deviceName}...", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
+                }
+                is ConnectionStatus.PermissionPending -> {
+                    Text("Approve Android USB Dialog", style = MaterialTheme.typography.titleMedium, color = ExposureAmber)
+                    Text("Tap OK for ${status.deviceName}", style = MaterialTheme.typography.bodySmall, color = EtchedSilver)
+                }
+                is ConnectionStatus.Connected -> {
+                    Text(if (liveViewActive) "Awaiting EVF stream..." else "Live View Paused", style = MaterialTheme.typography.titleMedium, color = OpticalWhite)
+                    Button(
+                        onClick = onToggleLiveView,
+                        colors = ButtonDefaults.buttonColors(containerColor = TallyCrimson),
+                        modifier = Modifier.testTag("btn_resume_lv"),
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (liveViewActive) "Restart LV" else "Start LV")
+                    }
+                }
+                is ConnectionStatus.Error -> {
+                    Text(status.message, style = MaterialTheme.typography.titleSmall, color = TallyCrimson)
+                    Button(
+                        onClick = onScanUsb,
+                        colors = ButtonDefaults.buttonColors(containerColor = TallyCrimson),
+                        modifier = Modifier.testTag("btn_retry_scan"),
+                    ) { Text("Scan USB-C") }
+                }
+                ConnectionStatus.Disconnected -> {
+                    Text("Canon EOS • Ready for USB", style = MaterialTheme.typography.titleMedium, color = OpticalWhite)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onConnectFirst,
+                            enabled = hasCompatibleDevice,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = TallyCrimson,
+                                disabledContainerColor = ControlHousing,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                            modifier = Modifier.testTag("btn_connect_camera"),
+                        ) {
+                            Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Connect")
+                        }
+                        OutlinedButton(
+                            onClick = onScanUsb,
+                            border = BorderStroke(1.dp, HairlineBorder),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier.testTag("btn_scan_usb"),
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = OpticalWhite)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Scan", color = OpticalWhite)
+                        }
                     }
                 }
             }

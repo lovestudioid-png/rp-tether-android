@@ -46,7 +46,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.cinema.AndroidExternalCodec
-import com.example.cinema.ExternalCameraInfo
 import com.example.cinema.VideoSourceMode
 import com.example.data.MonitorPreferences
 import com.example.model.CameraUiState
@@ -79,17 +78,22 @@ fun LinkScreen(
     onSetKeepAwake: (Boolean) -> Unit,
     onSetLevelLine: (Boolean) -> Unit,
     onSetFpsCap: (Int) -> Unit,
+    onSetProxyEnabled: (Boolean) -> Unit,
+    onSetProxyIncludeUi: (Boolean) -> Unit,
     onSetProxyBakeLut: (Boolean) -> Unit,
     onSetProxyBakeDesqueeze: (Boolean) -> Unit,
     onSetProxyBitrateMbps: (Int) -> Unit,
+    onSetGyroLogEnabled: (Boolean) -> Unit,
+    onSetHighBrightnessBoost: (Boolean) -> Unit,
+    onSetVolumeShutterEnabled: (Boolean) -> Unit,
     onSetVideoSourceMode: (VideoSourceMode) -> Unit,
-    onScanHdmiDevices: () -> Unit,
-    onSelectHdmiCamera: (ExternalCameraInfo) -> Unit,
+    onScanExternalCameras: () -> Unit,
+    onSelectHdmiCamera: (String) -> Unit,
     onSetHdmiCodec: (AndroidExternalCodec) -> Unit,
     onSetHdmiRecordAudio: (Boolean) -> Unit,
-    onSetHdmiSyncCameraSdRec: (Boolean) -> Unit,
-    onSetUsbControlOnlyMode: (Boolean) -> Unit,
     onToggleHdmiPreview: () -> Unit,
+    onSetUsbControlOnlyMode: (Boolean) -> Unit,
+    onSetSyncCameraSdRec: (Boolean) -> Unit,
     onClearLogs: () -> Unit,
 ) {
     Column(
@@ -123,26 +127,59 @@ fun LinkScreen(
             TactileDeckCard {
                 when (val s = uiState.connectionStatus) {
                     is ConnectionStatus.Connected -> {
+                        val profile = s.profile
+                        val rCaps = s.runtimeCaps
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(s.model, style = MaterialTheme.typography.titleMedium, color = OpticalWhite)
-                                    Text("${s.manufacturer} • FW ${s.firmware}", style = MaterialTheme.typography.labelMedium, color = EtchedSilver)
+                                    Text(
+                                        "${s.manufacturer} • ${profile.family.label} • FW ${s.firmware}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = EtchedSilver,
+                                    )
                                 }
-                                StatusPill(label = "Linked", dotColor = FocusGreen)
+                                StatusPill(label = profile.shortBadge, dotColor = FocusGreen)
                             }
                             if (s.serialNumber.isNotBlank()) {
                                 Text("Serial: ${s.serialNumber}", style = MaterialTheme.typography.labelMedium, color = EtchedSilver)
                             }
                             Text(
-                                text = "Frame payload: ${uiState.liveViewFrameSizeKb} KB • ${uiState.liveViewFps.toInt()} FPS",
+                                text = "AF Map: ${rCaps.sensorWidthUnits}×${rCaps.sensorHeightUnits} • Target ${rCaps.recommendedLiveViewFps} FPS • Live: ${uiState.liveViewFrameSizeKb} KB @ ${uiState.liveViewFps.toInt()} FPS",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = ExposureAmber,
                             )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                profile.capabilityTags().forEach { tag ->
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = MatteObsidian,
+                                        border = BorderStroke(1.dp, HairlineBorder),
+                                    ) {
+                                        Text(
+                                            text = tag,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 10.sp,
+                                            color = OpticalWhite.copy(alpha = 0.9f),
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            if (profile.limitationNote.isNotBlank()) {
+                                Text(
+                                    text = profile.limitationNote,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = EtchedSilver,
+                                )
+                            }
                             OutlinedButton(
                                 onClick = onDisconnect,
                                 border = BorderStroke(1.dp, TallyCrimson),
@@ -162,10 +199,10 @@ fun LinkScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text("No Active PTP Session", style = MaterialTheme.typography.titleMedium, color = OpticalWhite)
-                                StatusPill(label = "Standby", dotColor = ExposureAmber)
+                                StatusPill(label = "Auto-Detect", dotColor = ExposureAmber)
                             }
                             Text(
-                                text = "Target profile: Canon EOS RP (VID 0x04A9 / PID 0x32DA) and standard USB Still Image PTP cameras.",
+                                text = "Supports compatible Canon EOS R, RP, M, DSLR & Rebel models (VID 0x04A9). Auto-detects camera specs and optimizes settings on connect.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = EtchedSilver,
                             )
@@ -235,8 +272,8 @@ fun LinkScreen(
                                     }
                                     Text(
                                         text = when {
-                                            dev.isEosRp -> "EOS RP"
-                                            dev.isCanon -> "CANON"
+                                            dev.isKnownCanonModel -> dev.detectedProfile.shortBadge.uppercase()
+                                            dev.isCanon -> "CANON EOS"
                                             dev.isPtpCompatible -> "PTP"
                                             else -> "USB"
                                         },
@@ -252,9 +289,8 @@ fun LinkScreen(
                 }
             }
 
-            // HDMI/UVC Capture Card & USB-C Control-Only (v2)
+            // v2 HDMI / UVC Capture Card External Recording
             TactileDeckCard {
-                val isHdmiMode = preferences.videoSourceMode == VideoSourceMode.HDMI_CAPTURE
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -262,25 +298,25 @@ fun LinkScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("HDMI / UVC Capture Card (v2)", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
+                            Text("HDMI Capture Card (External REC)", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
                             Text(
-                                text = "Use Camera2 external USB-C HDMI capture card for clean external recording and USB-C strictly for camera control",
+                                text = "Capture clean full-res video via USB-C HDMI/UVC card while using USB-C PTP for camera control",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = EtchedSilver,
                             )
                         }
                         StatusPill(
                             label = when {
-                                uiState.hdmiRecordingActive -> "REC ${preferences.hdmiCodec.shortLabel}"
-                                uiState.hdmiCaptureActive -> "HDMI LIVE"
-                                isHdmiMode -> "HDMI READY"
+                                uiState.isRecordingHdmi -> "REC ${uiState.hdmiElapsedSec}s"
+                                uiState.hdmiPreviewActive -> "LIVE ${uiState.hdmiFps.toInt()}p"
+                                preferences.videoSourceMode == VideoSourceMode.HDMI_CAPTURE -> "HDMI"
                                 else -> "USB EVF"
                             },
                             dotColor = when {
-                                uiState.hdmiRecordingActive -> TallyCrimson
-                                uiState.hdmiCaptureActive -> FocusGreen
-                                isHdmiMode -> OpticalCyan
-                                else -> ExposureAmber
+                                uiState.isRecordingHdmi -> TallyCrimson
+                                uiState.hdmiPreviewActive -> FocusGreen
+                                preferences.videoSourceMode == VideoSourceMode.HDMI_CAPTURE -> ExposureAmber
+                                else -> EtchedSilver
                             },
                         )
                     }
@@ -295,7 +331,8 @@ fun LinkScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .clickable { onSetVideoSourceMode(mode) },
+                                    .clickable { onSetVideoSourceMode(mode) }
+                                    .testTag("btn_source_${mode.name.lowercase()}"),
                                 shape = RoundedCornerShape(8.dp),
                                 color = if (selected) OpticalCyan.copy(alpha = 0.2f) else MatteObsidian,
                                 border = BorderStroke(1.dp, if (selected) OpticalCyan else HairlineBorder),
@@ -306,7 +343,7 @@ fun LinkScreen(
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                     fontSize = 11.sp,
                                     color = if (selected) OpticalCyan else OpticalWhite,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                                 )
                             }
                         }
@@ -314,77 +351,82 @@ fun LinkScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        OutlinedButton(
-                            onClick = onScanHdmiDevices,
-                            border = BorderStroke(1.dp, HairlineBorder),
-                        ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = OpticalWhite, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Scan Capture", color = OpticalWhite)
-                        }
-                        Button(
-                            onClick = onToggleHdmiPreview,
-                            enabled = uiState.hdmiDevices.isNotEmpty(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (uiState.hdmiCaptureActive) TallyCrimson else FocusGreen,
-                            ),
-                        ) {
-                            Text(
-                                text = when {
-                                    uiState.hdmiRecordingActive -> "Stop REC"
-                                    uiState.hdmiCaptureActive -> "Stop Preview"
-                                    else -> "Start HDMI Preview"
-                                },
-                                color = MatteObsidian,
-                                fontWeight = FontWeight.Bold,
-                            )
+                        Text(
+                            text = "Capture Devices (${uiState.availableExternalCameras.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = OpticalWhite,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onScanExternalCameras,
+                                border = BorderStroke(1.dp, HairlineBorder),
+                                modifier = Modifier.testTag("btn_scan_hdmi"),
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = OpticalWhite, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Scan", color = OpticalWhite, fontSize = 11.sp)
+                            }
+                            Button(
+                                onClick = onToggleHdmiPreview,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (uiState.hdmiPreviewActive) TallyCrimson else FocusGreen,
+                                ),
+                                modifier = Modifier.testTag("btn_toggle_hdmi_preview"),
+                            ) {
+                                Text(
+                                    text = if (uiState.hdmiPreviewActive) "Stop HDMI" else "Start HDMI",
+                                    color = MatteObsidian,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                )
+                            }
                         }
                     }
 
-                    uiState.hdmiError?.let { err ->
-                        Text(err, style = MaterialTheme.typography.bodySmall, color = TallyCrimson)
-                    }
-
-                    if (uiState.hdmiDevices.isNotEmpty()) {
-                        Text("External Video Capture Device", style = MaterialTheme.typography.labelMedium, color = EtchedSilver)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            uiState.hdmiDevices.forEach { dev ->
-                                val selected = preferences.hdmiCameraId == dev.id
+                    if (uiState.availableExternalCameras.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            uiState.availableExternalCameras.forEach { cam ->
+                                val selected = preferences.hdmiCameraId == cam.id ||
+                                    (preferences.hdmiCameraId.isBlank() && cam == uiState.availableExternalCameras.first())
                                 Surface(
                                     modifier = Modifier
+                                        .fillMaxWidth()
                                         .clip(RoundedCornerShape(8.dp))
-                                        .clickable { onSelectHdmiCamera(dev) },
+                                        .clickable { onSelectHdmiCamera(cam.id) },
                                     shape = RoundedCornerShape(8.dp),
-                                    color = if (selected) FocusGreen.copy(alpha = 0.2f) else MatteObsidian,
+                                    color = if (selected) FocusGreen.copy(alpha = 0.14f) else MatteObsidian,
                                     border = BorderStroke(1.dp, if (selected) FocusGreen else HairlineBorder),
                                 ) {
-                                    Text(
-                                        text = "${dev.label} (${dev.maxWidth}x${dev.maxHeight})",
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontSize = 11.sp,
-                                        color = if (selected) FocusGreen else OpticalWhite,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(cam.label, style = MaterialTheme.typography.bodySmall, color = OpticalWhite, modifier = Modifier.weight(1f))
+                                        Text(
+                                            text = "${cam.maxWidth}x${cam.maxHeight}" + if (cam.isExternal) " • UVC" else "",
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 10.sp,
+                                            color = if (cam.isExternal) FocusGreen else EtchedSilver,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    Text("External Recording Codec", style = MaterialTheme.typography.labelMedium, color = EtchedSilver)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         AndroidExternalCodec.entries.forEach { codec ->
                             val selected = preferences.hdmiCodec == codec
                             Surface(
                                 modifier = Modifier
+                                    .weight(1f)
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable { onSetHdmiCodec(codec) },
                                 shape = RoundedCornerShape(8.dp),
@@ -392,40 +434,40 @@ fun LinkScreen(
                                 border = BorderStroke(1.dp, if (selected) ExposureAmber else HairlineBorder),
                             ) {
                                 Text(
-                                    text = codec.label,
+                                    text = codec.shortLabel,
                                     fontFamily = JetBrainsMonoFontFamily,
-                                    fontSize = 11.sp,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 11.sp,
                                     color = if (selected) ExposureAmber else OpticalWhite,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                 )
                             }
                         }
                     }
 
                     PreferenceSwitchRow(
-                        title = "USB-C Control Only (Pause USB EVF)",
-                        subtitle = "Stops PTP Live View over USB-C so a hub lets USB-C handle only exposure, AF & shutter with clean HDMI out",
+                        title = "USB-C Control-Only Mode",
+                        subtitle = "Pauses USB Live View polling so USB-C stays dedicated to camera control while HDMI carries video",
                         checked = preferences.usbControlOnlyMode,
-                        testTag = "switch_android_usb_control_only",
+                        testTag = "switch_usb_control_only",
                         onCheckedChange = onSetUsbControlOnlyMode,
                     )
                     PreferenceSwitchRow(
-                        title = "Record Embedded Audio (AAC 48kHz)",
-                        subtitle = "Captures audio alongside external video recording",
-                        checked = preferences.hdmiRecordAudio,
-                        testTag = "switch_android_hdmi_audio",
-                        onCheckedChange = onSetHdmiRecordAudio,
+                        title = "Sync Camera SD Card REC",
+                        subtitle = "Off by default (external HDMI recording only). Turn on to also trigger camera SD card recording.",
+                        checked = preferences.syncCameraSdRec,
+                        testTag = "switch_sync_camera_sd_rec",
+                        onCheckedChange = onSetSyncCameraSdRec,
                     )
                     PreferenceSwitchRow(
-                        title = "Sync Camera SD Card REC",
-                        subtitle = "Off = external HDMI recording only. On = also triggers camera SD card REC over USB-C",
-                        checked = preferences.hdmiSyncCameraSdRec,
-                        testTag = "switch_android_hdmi_sync_sd",
-                        onCheckedChange = onSetHdmiSyncCameraSdRec,
+                        title = "Record HDMI / Audio Track",
+                        subtitle = "Records 48kHz AAC audio into the external MP4 when microphone permission is granted",
+                        checked = preferences.hdmiRecordAudio,
+                        testTag = "switch_hdmi_record_audio",
+                        onCheckedChange = onSetHdmiRecordAudio,
                     )
 
-                    val lastHdmi = uiState.hdmiLastRecording
+                    val lastHdmi = uiState.lastHdmiRecording
                     if (lastHdmi != null) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -434,10 +476,10 @@ fun LinkScreen(
                             border = BorderStroke(1.dp, HairlineBorder),
                         ) {
                             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("Last HDMI Master: ${lastHdmi.filename}", style = MaterialTheme.typography.labelMedium, color = FocusGreen)
+                                Text("Last HDMI: ${lastHdmi.filename}", style = MaterialTheme.typography.labelMedium, color = FocusGreen)
                                 Text(
-                                    text = "${lastHdmi.codec.shortLabel} • ${lastHdmi.width}x${lastHdmi.height} • ${lastHdmi.durationSec}s" +
-                                        (if (lastHdmi.hasAudio) " • Audio" else " • Silent"),
+                                    text = "${lastHdmi.width}x${lastHdmi.height} • ${lastHdmi.codec.shortLabel} • ${lastHdmi.durationSec}s" +
+                                        if (lastHdmi.hasAudio) " • AAC" else " • Video",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = EtchedSilver,
                                 )
@@ -456,15 +498,29 @@ fun LinkScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Mobile Proxy MP4 Recording", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
+                            Text("Mobile Proxy MP4 (24fps CFR)", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
                             Text(
-                                text = "Saves H.264 preview clips to Movies/RP Tether (no audio over USB-C PTP)",
+                                text = "Locks constant 24fps (prioritizing smooth FPS over bitrate) in Movies/RP Tether",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = EtchedSilver,
                             )
                         }
-                        StatusPill(label = "${preferences.proxyBitrateMbps} Mbps", dotColor = ExposureAmber)
+                        StatusPill(label = "24p • ${preferences.proxyBitrateMbps}M", dotColor = ExposureAmber)
                     }
+                    PreferenceSwitchRow(
+                        title = "Enable Proxy with REC",
+                        subtitle = "Automatically records a 24fps phone MP4 whenever you tap REC",
+                        checked = preferences.proxyEnabled,
+                        testTag = "switch_link_proxy_enable",
+                        onCheckedChange = onSetProxyEnabled,
+                    )
+                    PreferenceSwitchRow(
+                        title = "Include Entire App UI (Tutorial Mode)",
+                        subtitle = "Records full screen with scopes, dials, LUTs & menus into Movies/RP Tether (works even offline)",
+                        checked = preferences.proxyIncludeUi,
+                        testTag = "switch_proxy_include_ui",
+                        onCheckedChange = onSetProxyIncludeUi,
+                    )
                     PreferenceSwitchRow(
                         title = "Bake Active 3D LUT",
                         subtitle = "Embeds your selected film look into saved proxy clips",
@@ -481,11 +537,11 @@ fun LinkScreen(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Bitrate", style = MaterialTheme.typography.bodyMedium, color = OpticalWhite, modifier = Modifier.weight(1f))
-                        listOf(3, 5, 8).forEach { mbps ->
+                        Text("Bitrate (24fps priority)", style = MaterialTheme.typography.bodyMedium, color = OpticalWhite, modifier = Modifier.weight(1f))
+                        listOf(1, 2, 3, 4).forEach { mbps ->
                             val selected = preferences.proxyBitrateMbps == mbps
                             Surface(
                                 modifier = Modifier
@@ -502,7 +558,7 @@ fun LinkScreen(
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                     fontSize = 12.sp,
                                     color = if (selected) ExposureAmber else OpticalWhite,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp),
                                 )
                             }
                         }
@@ -518,8 +574,67 @@ fun LinkScreen(
                             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text("Last Proxy: ${last.filename}", style = MaterialTheme.typography.labelMedium, color = FocusGreen)
                                 Text(
-                                    text = "${last.width}x${last.height} • ${last.durationSec}s • ${last.frameCount} frames • ${last.sizeLabel}" +
+                                    text = "${last.width}x${last.height} • ${String.format("%.1f", last.avgFps)}fps • ${last.durationSec}s • ${last.sizeLabel}" +
                                         (if (last.lutLabel != null) " • ${last.lutLabel}" else ""),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EtchedSilver,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Gyroflow Phone IMU Logger (.gcsv)
+            TactileDeckCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Gyroflow IMU Log (.gcsv)", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
+                            Text(
+                                text = "Records 200Hz phone gyro + accel synced with REC into Download/RP Tether",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = EtchedSilver,
+                            )
+                        }
+                        StatusPill(
+                            label = when {
+                                !uiState.gyroSensorAvailable -> "No Gyro"
+                                uiState.isLoggingGyro -> "LOG ${uiState.gyroCurrentHz.toInt()}Hz"
+                                preferences.gyroLogEnabled -> "Ready"
+                                else -> "Off"
+                            },
+                            dotColor = when {
+                                !uiState.gyroSensorAvailable -> TallyCrimson
+                                uiState.isLoggingGyro -> FocusGreen
+                                preferences.gyroLogEnabled -> ExposureAmber
+                                else -> EtchedSilver
+                            },
+                        )
+                    }
+                    PreferenceSwitchRow(
+                        title = "Log Phone Gyro with REC",
+                        subtitle = "Mount phone on hot shoe for accurate Gyroflow stabilization on EOS bodies without internal gyro data",
+                        checked = preferences.gyroLogEnabled,
+                        testTag = "switch_link_gyro_log",
+                        onCheckedChange = onSetGyroLogEnabled,
+                    )
+                    val lastGyro = uiState.lastGyroLog
+                    if (lastGyro != null) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp),
+                            color = MatteObsidian,
+                            border = BorderStroke(1.dp, HairlineBorder),
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Last Gyro Log: ${lastGyro.filename}", style = MaterialTheme.typography.labelMedium, color = FocusGreen)
+                                Text(
+                                    text = "${lastGyro.sampleCount} samples • ${String.format("%.0f", lastGyro.avgHz)}Hz • ${lastGyro.durationSec}s • ${lastGyro.sizeLabel}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = EtchedSilver,
                                 )
@@ -548,11 +663,25 @@ fun LinkScreen(
                         onCheckedChange = onSetKeepAwake,
                     )
                     PreferenceSwitchRow(
-                        title = "Center Horizon Level Line",
-                        subtitle = "Shows optical reference horizon inside viewfinder",
+                        title = "Live IMU Horizon Level",
+                        subtitle = "Uses phone tilt sensors to show roll & pitch level inside viewfinder",
                         checked = preferences.showLevelLine,
                         testTag = "switch_level_line",
                         onCheckedChange = onSetLevelLine,
+                    )
+                    PreferenceSwitchRow(
+                        title = "Outdoor Max Brightness",
+                        subtitle = "Overrides screen brightness to 100% for bright daylight shooting",
+                        checked = preferences.highBrightnessBoost,
+                        testTag = "switch_brightness_boost",
+                        onCheckedChange = onSetHighBrightnessBoost,
+                    )
+                    PreferenceSwitchRow(
+                        title = "Volume Key Shutter / REC",
+                        subtitle = "Use phone volume up/down to capture photo or toggle REC on Monitor",
+                        checked = preferences.volumeShutterEnabled,
+                        testTag = "switch_volume_shutter",
+                        onCheckedChange = onSetVolumeShutterEnabled,
                     )
                     Column {
                         Row(
@@ -582,14 +711,17 @@ fun LinkScreen(
                 }
             }
 
-            // EOS RP Setup Guide
+            // Model-Specific Setup Guide
             TactileDeckCard {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Canon EOS RP USB-C Checklist", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
-                    ChecklistLine("1", "Turn off Wi-Fi / Bluetooth in the EOS RP wireless menu (USB tethering is blocked when wireless is active).")
-                    ChecklistLine("2", "Use a USB-C 3.1 / data-rated cable — charge-only cables will not enumerate on Android USB Host.")
-                    ChecklistLine("3", "Set camera mode dial to M, Av, Tv, or P for stills (Movie mode for video recording).")
-                    ChecklistLine("4", "Approve Android's USB permission dialog to open the Canon EOS PTP session.")
+                    Text(
+                        text = "${uiState.activeProfile.displayName} USB Checklist",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = OpticalWhite,
+                    )
+                    uiState.activeProfile.setupChecklist.forEachIndexed { idx, line ->
+                        ChecklistLine("${idx + 1}", line)
+                    }
                 }
             }
 

@@ -56,6 +56,7 @@ object PtpProtocol {
         val availableValues: Map<Int, List<Int>>,
         val addedObjects: List<AddedObjectEvent>,
         val afSuccess: Boolean?,
+        val rawPropDumps: Map<Int, String> = emptyMap(),
     )
 
     data class AddedObjectEvent(
@@ -82,6 +83,9 @@ object PtpProtocol {
         val model: String,
         val deviceVersion: String,
         val serialNumber: String,
+        val operationsSupported: Set<Int> = emptySet(),
+        val eventsSupported: Set<Int> = emptySet(),
+        val devicePropertiesSupported: Set<Int> = emptySet(),
     )
 
     fun encodeCommand(
@@ -125,6 +129,27 @@ object PtpProtocol {
         buffer.putInt(12)
         buffer.putInt(propertyCode)
         buffer.putInt(value)
+        return buffer.array()
+    }
+
+    /**
+     * Encodes the 28-byte payload for EOS_SetLiveAfFrame (0x915A):
+     * [count=1][reserved=0][reserved=0][centerX][centerY][width][height]
+     */
+    fun encodeLiveAfFramePayload(
+        centerX: Int,
+        centerY: Int,
+        width: Int = 400,
+        height: Int = 400,
+    ): ByteArray {
+        val buffer = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.putInt(1)
+        buffer.putInt(0)
+        buffer.putInt(0)
+        buffer.putInt(centerX.coerceAtLeast(0))
+        buffer.putInt(centerY.coerceAtLeast(0))
+        buffer.putInt(width.coerceAtLeast(100))
+        buffer.putInt(height.coerceAtLeast(100))
         return buffer.array()
     }
 
@@ -179,16 +204,24 @@ object PtpProtocol {
             buf.short // vendorExtensionVersion
             readPtpString(buf) // vendorExtensionDesc
             buf.short // functionalMode
-            skipUint16Array(buf) // opsSupported
-            skipUint16Array(buf) // eventsSupported
-            skipUint16Array(buf) // devicePropsSupported
+            val opsSupported = readUint16Set(buf)
+            val eventsSupported = readUint16Set(buf)
+            val devicePropsSupported = readUint16Set(buf)
             skipUint16Array(buf) // captureFormats
             skipUint16Array(buf) // imageFormats
             val manufacturer = readPtpString(buf)
             val model = readPtpString(buf)
             val deviceVersion = readPtpString(buf)
             val serial = readPtpString(buf)
-            DeviceInfoSummary(manufacturer, model, deviceVersion, serial)
+            DeviceInfoSummary(
+                manufacturer = manufacturer,
+                model = model,
+                deviceVersion = deviceVersion,
+                serialNumber = serial,
+                operationsSupported = opsSupported,
+                eventsSupported = eventsSupported,
+                devicePropertiesSupported = devicePropsSupported,
+            )
         } catch (_: Exception) {
             null
         }
@@ -238,6 +271,7 @@ object PtpProtocol {
         val props = mutableListOf<EosPropertyUpdate>()
         val availMap = mutableMapOf<Int, List<Int>>()
         val added = mutableListOf<AddedObjectEvent>()
+        val rawDumps = mutableMapOf<Int, String>()
         var afResult: Boolean? = null
 
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
@@ -252,8 +286,26 @@ object PtpProtocol {
                 CanonEosConstants.EC_EOS_PROP_VALUE_CHANGED -> {
                     if (recordEnd - buf.position() >= 8) {
                         val propCode = buf.int
+                        val valueStart = buf.position()
                         val value = buf.int
                         props.add(EosPropertyUpdate(propCode, value))
+                        val valueLen = recordEnd - valueStart
+                        if (valueLen > 4 && propCode in setOf(
+                                CanonEosConstants.DPC_EOS_MOV_SIZE,
+                                CanonEosConstants.DPC_EOS_MOVIE_PARAM,
+                                CanonEosConstants.DPC_EOS_MOVIE_PARAM2,
+                                CanonEosConstants.DPC_EOS_MOVIE_PARAM3,
+                                CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
+                            )
+                        ) {
+                            val dumpLen = minOf(valueLen, 48)
+                            val bytes = ByteArray(dumpLen)
+                            val savedPos = buf.position()
+                            buf.position(valueStart)
+                            buf.get(bytes)
+                            buf.position(savedPos)
+                            rawDumps[propCode] = bytes.joinToString(" ") { "%02X".format(it) }
+                        }
                     }
                 }
                 CanonEosConstants.EC_EOS_AVAIL_LIST_CHANGED -> {
@@ -261,7 +313,9 @@ object PtpProtocol {
                         val propCode = buf.int
                         buf.int // dataType
                         val count = buf.int
-                        if (count in 1..256 && recordEnd - buf.position() >= count * 4) {
+                        if (count == 0) {
+                            availMap[propCode] = emptyList()
+                        } else if (count in 1..256 && recordEnd - buf.position() >= count * 4) {
                             val list = List(count) { buf.int }
                             availMap[propCode] = list
                         }
@@ -301,6 +355,7 @@ object PtpProtocol {
             availableValues = availMap,
             addedObjects = added,
             afSuccess = afResult,
+            rawPropDumps = rawDumps,
         )
     }
 
@@ -352,6 +407,16 @@ object PtpProtocol {
         return if (eoi > soi) data.copyOfRange(soi, eoi) else null
     }
 
+    /** Returns the offset of the first JPEG SOI marker (FF D8), or -1 if absent. */
+    fun findJpegStart(data: ByteArray): Int {
+        for (i in 0 until data.size - 1) {
+            if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD8.toByte()) {
+                return i
+            }
+        }
+        return -1
+    }
+
     private fun readPtpString(buf: ByteBuffer): String {
         if (buf.remaining() < 1) return ""
         val numChars = buf.get().toInt() and 0xFF
@@ -364,6 +429,17 @@ object PtpProtocol {
             if (ch != 0) sb.append(ch.toChar())
         }
         return sb.toString()
+    }
+
+    private fun readUint16Set(buf: ByteBuffer): Set<Int> {
+        if (buf.remaining() < 4) return emptySet()
+        val count = buf.int
+        if (count <= 0 || count > 2048 || buf.remaining() < count * 2) return emptySet()
+        val out = HashSet<Int>(count)
+        repeat(count) {
+            out.add(buf.short.toInt() and 0xFFFF)
+        }
+        return out
     }
 
     private fun skipUint16Array(buf: ByteBuffer) {

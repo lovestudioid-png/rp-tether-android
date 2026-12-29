@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
 import kotlin.math.pow
 
@@ -101,7 +102,7 @@ object LutEngine {
         CinemaLut(LUT_MONO_ID, "Mono Hi-C", "Cinema", "Panchromatic high-contrast cinema black & white"),
     )
 
-    private val cachedCubes = mutableMapOf<String, Lut3D>()
+    private val cachedCubes = ConcurrentHashMap<String, Lut3D>()
 
     /**
      * Parses a standard .cube 3D LUT file safely with strict size limits (up to 65^3).
@@ -119,7 +120,7 @@ object LutEngine {
 
         input.bufferedReader().useLines { lines ->
             for (raw in lines) {
-                val line = raw.trim()
+                val line = raw.removePrefix("\uFEFF").trim()
                 if (line.isEmpty() || line.startsWith("#")) continue
                 when {
                     line.startsWith("TITLE", ignoreCase = true) -> {
@@ -332,14 +333,14 @@ object LutEngine {
         intensity: Float,
         splitCompare: Boolean,
         splitPosition: Float = 0.5f,
+        maxSide: Int = 512,
     ): Bitmap = withContext(Dispatchers.Default) {
         val w = source.width
         val h = source.height
         val mix = intensity.coerceIn(0f, 1f)
         if (mix <= 0.01f) return@withContext source
 
-        // Use a crisp monitor-resolution buffer for real-time frame rates on mobile CPUs
-        val maxSide = 640
+        // Crisp monitor-resolution buffer for smooth real-time LUT preview on mobile CPUs
         val scale = if (w > maxSide) maxSide.toFloat() / w else 1f
         val tw = (w * scale).toInt().coerceAtLeast(1)
         val th = (h * scale).toInt().coerceAtLeast(1)
@@ -351,71 +352,80 @@ object LutEngine {
 
         val splitX = if (splitCompare) (tw * splitPosition.coerceIn(0.05f, 0.95f)).toInt() else -1
 
-        // Fast 32-bit trilinear lookup directly on integer array
         val size = lut.size
-        val maxIdx = (size - 1).toFloat()
+        val sizeM1 = size - 1
+        val scaleIdx = sizeM1 / 255f
         val tbl = lut.table
-        val strideG = size
-        val strideB = size * size
+        val strideG = size * 3
+        val strideB = size * size * 3
 
         for (y in 0 until th) {
             val row = y * tw
-            for (x in 0 until tw) {
-                if (splitCompare && x < splitX) continue
+            val startX = if (splitCompare) splitX.coerceIn(0, tw) else 0
+            for (x in startX until tw) {
                 val idx = row + x
                 val px = pixels[idx]
-                val rIn = ((px shr 16) and 0xFF) / 255f
-                val gIn = ((px shr 8) and 0xFF) / 255f
-                val bIn = (px and 0xFF) / 255f
+                val ri = (px shr 16) and 0xFF
+                val gi = (px shr 8) and 0xFF
+                val bi = px and 0xFF
 
-                val rf = rIn * maxIdx
-                val gf = gIn * maxIdx
-                val bf = bIn * maxIdx
-                val r0 = rf.toInt().coerceIn(0, size - 1)
-                val g0 = gf.toInt().coerceIn(0, size - 1)
-                val b0 = bf.toInt().coerceIn(0, size - 1)
-                val r1 = if (r0 + 1 < size) r0 + 1 else r0
-                val g1 = if (g0 + 1 < size) g0 + 1 else g0
-                val b1 = if (b0 + 1 < size) b0 + 1 else b0
+                val rf = ri * scaleIdx
+                val gf = gi * scaleIdx
+                val bf = bi * scaleIdx
+                val r0 = rf.toInt().coerceIn(0, sizeM1)
+                val g0 = gf.toInt().coerceIn(0, sizeM1)
+                val b0 = bf.toInt().coerceIn(0, sizeM1)
+                val r1 = if (r0 < sizeM1) r0 + 1 else r0
+                val g1 = if (g0 < sizeM1) g0 + 1 else g0
+                val b1 = if (b0 < sizeM1) b0 + 1 else b0
                 val fr = rf - r0
                 val fg = gf - g0
                 val fb = bf - b0
 
-                val i000 = (b0 * strideB + g0 * strideG + r0) * 3
-                val i100 = (b0 * strideB + g0 * strideG + r1) * 3
-                val i010 = (b0 * strideB + g1 * strideG + r0) * 3
-                val i110 = (b0 * strideB + g1 * strideG + r1) * 3
-                val i001 = (b1 * strideB + g0 * strideG + r0) * 3
-                val i101 = (b1 * strideB + g0 * strideG + r1) * 3
-                val i011 = (b1 * strideB + g1 * strideG + r0) * 3
-                val i111 = (b1 * strideB + g1 * strideG + r1) * 3
+                val oR0 = r0 * 3
+                val oR1 = r1 * 3
+                val oG0 = g0 * strideG
+                val oG1 = g1 * strideG
+                val oB0 = b0 * strideB
+                val oB1 = b1 * strideB
 
-                val outR = trilinear(tbl, i000, i100, i010, i110, i001, i101, i011, i111, 0, fr, fg, fb)
-                val outG = trilinear(tbl, i000, i100, i010, i110, i001, i101, i011, i111, 1, fr, fg, fb)
-                val outB = trilinear(tbl, i000, i100, i010, i110, i001, i101, i011, i111, 2, fr, fg, fb)
+                val i000 = oB0 + oG0 + oR0
+                val i100 = oB0 + oG0 + oR1
+                val i010 = oB0 + oG1 + oR0
+                val i110 = oB0 + oG1 + oR1
+                val i001 = oB1 + oG0 + oR0
+                val i101 = oB1 + oG0 + oR1
+                val i011 = oB1 + oG1 + oR0
+                val i111 = oB1 + oG1 + oR1
 
-                val mr = ((rIn + (outR - rIn) * mix) * 255f).toInt().coerceIn(0, 255)
-                val mg = ((gIn + (outG - gIn) * mix) * 255f).toInt().coerceIn(0, 255)
-                val mb = ((bIn + (outB - bIn) * mix) * 255f).toInt().coerceIn(0, 255)
-                pixels[idx] = Color.rgb(mr, mg, mb)
+                // Red
+                val r00 = tbl[i000] + (tbl[i100] - tbl[i000]) * fr
+                val r10 = tbl[i010] + (tbl[i110] - tbl[i010]) * fr
+                val r01 = tbl[i001] + (tbl[i101] - tbl[i001]) * fr
+                val r11 = tbl[i011] + (tbl[i111] - tbl[i011]) * fr
+                val outR = (r00 + (r10 - r00) * fg) + ((r01 + (r11 - r01) * fg) - (r00 + (r10 - r00) * fg)) * fb
+
+                // Green
+                val g00 = tbl[i000 + 1] + (tbl[i100 + 1] - tbl[i000 + 1]) * fr
+                val g10 = tbl[i010 + 1] + (tbl[i110 + 1] - tbl[i010 + 1]) * fr
+                val g01 = tbl[i001 + 1] + (tbl[i101 + 1] - tbl[i001 + 1]) * fr
+                val g11 = tbl[i011 + 1] + (tbl[i111 + 1] - tbl[i011 + 1]) * fr
+                val outG = (g00 + (g10 - g00) * fg) + ((g01 + (g11 - g01) * fg) - (g00 + (g10 - g00) * fg)) * fb
+
+                // Blue
+                val b00 = tbl[i000 + 2] + (tbl[i100 + 2] - tbl[i000 + 2]) * fr
+                val b10 = tbl[i010 + 2] + (tbl[i110 + 2] - tbl[i010 + 2]) * fr
+                val b01 = tbl[i001 + 2] + (tbl[i101 + 2] - tbl[i001 + 2]) * fr
+                val b11 = tbl[i011 + 2] + (tbl[i111 + 2] - tbl[i011 + 2]) * fr
+                val outB = (b00 + (b10 - b00) * fg) + ((b01 + (b11 - b01) * fg) - (b00 + (b10 - b00) * fg)) * fb
+
+                val mr = (ri + (outR * 255f - ri) * mix).toInt().coerceIn(0, 255)
+                val mg = (gi + (outG * 255f - gi) * mix).toInt().coerceIn(0, 255)
+                val mb = (bi + (outB * 255f - bi) * mix).toInt().coerceIn(0, 255)
+                pixels[idx] = (0xFF shl 24) or (mr shl 16) or (mg shl 8) or mb
             }
         }
         Bitmap.createBitmap(pixels, tw, th, Bitmap.Config.ARGB_8888)
-    }
-
-    private fun trilinear(
-        t: FloatArray,
-        i000: Int, i100: Int, i010: Int, i110: Int,
-        i001: Int, i101: Int, i011: Int, i111: Int,
-        c: Int, fr: Float, fg: Float, fb: Float,
-    ): Float {
-        val c00 = t[i000 + c] + (t[i100 + c] - t[i000 + c]) * fr
-        val c10 = t[i010 + c] + (t[i110 + c] - t[i010 + c]) * fr
-        val c01 = t[i001 + c] + (t[i101 + c] - t[i001 + c]) * fr
-        val c11 = t[i011 + c] + (t[i111 + c] - t[i011 + c]) * fr
-        val c0 = c00 + (c10 - c00) * fg
-        val c1 = c01 + (c11 - c01) * fg
-        return c0 + (c1 - c0) * fb
     }
 
     private fun buildProceduralCube(

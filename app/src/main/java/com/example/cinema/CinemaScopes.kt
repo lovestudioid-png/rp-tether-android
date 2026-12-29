@@ -13,6 +13,23 @@ enum class ScopeMode(val label: String) {
     VECTORSCOPE("Vector"),
 }
 
+enum class ScopeSize(
+    val shortLabel: String,
+    val label: String,
+    val waveWidthDp: Int,
+    val waveHeightDp: Int,
+    val vectorDp: Int,
+    val histWidthDp: Int,
+    val histHeightDp: Int,
+) {
+    SMALL("S", "Small", waveWidthDp = 160, waveHeightDp = 76, vectorDp = 112, histWidthDp = 134, histHeightDp = 48),
+    MEDIUM("M", "Medium", waveWidthDp = 228, waveHeightDp = 112, vectorDp = 152, histWidthDp = 184, histHeightDp = 66),
+    LARGE("L", "Large", waveWidthDp = 310, waveHeightDp = 154, vectorDp = 204, histWidthDp = 240, histHeightDp = 86),
+    XL("XL", "XL", waveWidthDp = 400, waveHeightDp = 196, vectorDp = 248, histWidthDp = 300, histHeightDp = 108);
+
+    fun next(): ScopeSize = entries[(ordinal + 1) % entries.size]
+}
+
 enum class AspectMatte(val label: String, val ratio: Float?) {
     NONE("Off", null),
     SCOPE_239("2.39:1", 2.39f),
@@ -22,6 +39,34 @@ enum class AspectMatte(val label: String, val ratio: Float?) {
     ACADEMY_43("4:3", 4f / 3f),
     SQUARE_11("1:1", 1f),
     VERTICAL_916("9:16", 9f / 16f),
+    UNIVISIUM_200("2:1", 2.0f),
+    FULL_FRAME_32("3:2", 3f / 2f),
+    PORTRAIT_45("4:5", 4f / 5f),
+    BROADCAST_149("14:9", 14f / 9f);
+
+    fun next(): AspectMatte {
+        val list = displayOrder
+        val idx = list.indexOf(this)
+        return if (idx < 0) NONE else list[(idx + 1) % list.size]
+    }
+
+    companion object {
+        /** Ordered widest cinema scope to vertical social portrait for fast field cycling. */
+        val displayOrder: List<AspectMatte> = listOf(
+            NONE,
+            SCOPE_239,
+            SCOPE_235,
+            UNIVISIUM_200,
+            FLAT_185,
+            HD_169,
+            BROADCAST_149,
+            FULL_FRAME_32,
+            ACADEMY_43,
+            SQUARE_11,
+            PORTRAIT_45,
+            VERTICAL_916,
+        )
+    }
 }
 
 enum class AnamorphicDesqueeze(val label: String, val factor: Float) {
@@ -111,9 +156,9 @@ object CinemaScopes {
      * Renders a real Luminance Waveform scope bitmap (horizontal position = image X, vertical = IRE 0..100%).
      */
     suspend fun renderWaveform(source: Bitmap): Bitmap = withContext(Dispatchers.Default) {
-        val scopeW = 160
-        val scopeH = 96
-        val sampleH = 64
+        val scopeW = 240
+        val scopeH = 144
+        val sampleH = 80
         val scaled = Bitmap.createScaledBitmap(source, scopeW, sampleH, false)
         val px = IntArray(scopeW * sampleH)
         scaled.getPixels(px, 0, scopeW, 0, 0, scopeW, sampleH)
@@ -151,10 +196,10 @@ object CinemaScopes {
      * Renders a real RGB Parade scope bitmap with R, G, and B vertical traces side-by-side.
      */
     suspend fun renderParade(source: Bitmap): Bitmap = withContext(Dispatchers.Default) {
-        val segW = 54
+        val segW = 80
         val scopeW = segW * 3
-        val scopeH = 96
-        val sampleH = 56
+        val scopeH = 144
+        val sampleH = 72
         val scaled = Bitmap.createScaledBitmap(source, segW, sampleH, false)
         val px = IntArray(segW * sampleH)
         scaled.getPixels(px, 0, segW, 0, 0, segW, sampleH)
@@ -201,11 +246,11 @@ object CinemaScopes {
      * Renders a real Vectorscope (Cb/Cr polar chrominance plot).
      */
     suspend fun renderVectorscope(source: Bitmap): Bitmap = withContext(Dispatchers.Default) {
-        val size = 104
+        val size = 156
         val half = size / 2f
-        val scaled = Bitmap.createScaledBitmap(source, 84, 56, false)
-        val px = IntArray(84 * 56)
-        scaled.getPixels(px, 0, 84, 0, 0, 84, 56)
+        val scaled = Bitmap.createScaledBitmap(source, 112, 74, false)
+        val px = IntArray(112 * 74)
+        scaled.getPixels(px, 0, 112, 0, 0, 112, 74)
         if (scaled !== source) scaled.recycle()
 
         val density = IntArray(size * size)

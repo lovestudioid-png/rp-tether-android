@@ -128,12 +128,134 @@ object FrameAnalyzer {
     } catch (_: Exception) {
         null
     }
+
+    fun decodeJpegScaled(bytes: ByteArray, maxLongEdge: Int = 1600): Bitmap? = try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        var sampleSize = 1
+        while (longEdge / (sampleSize * 2) >= maxLongEdge) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    } catch (_: Exception) {
+        null
+    }
+
+    fun decodeUriScaled(context: Context, uriString: String, maxLongEdge: Int = 1920): Bitmap? = try {
+        val uri = android.net.Uri.parse(uriString)
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        var sampleSize = 1
+        while (longEdge / (sampleSize * 2) >= maxLongEdge) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    } catch (_: Exception) {
+        null
+    }
 }
 
 /**
- * Zero-permission scoped MediaStore saver for captured photos downloaded over USB-C.
+ * Zero-permission scoped MediaStore saver & reader for photos and proxy/SD clips
+ * created by RP Tether in Pictures/RP Tether and Movies/RP Tether.
  */
 object MediaStoreSaver {
+    /**
+     * Streams a JPEG, RAW (.CR3/.CR2), or MP4/MOV file directly into the appropriate scoped
+     * MediaStore collection (Pictures / Download / Movies › RP Tether), deleting the pending
+     * entry cleanly if the USB transfer fails or is aborted.
+     */
+    suspend fun saveStreamedMedia(
+        context: Context,
+        displayName: String,
+        mediaKind: com.example.model.MediaKind,
+        writer: suspend (java.io.OutputStream) -> Boolean,
+    ): String? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val baseName = displayName.substringBeforeLast('.').ifBlank { "EOSRP_${System.currentTimeMillis()}" }
+        val originalExt = displayName.substringAfterLast('.', "").lowercase()
+
+        val (collection, safeName, mime, relPath) = when (mediaKind) {
+            com.example.model.MediaKind.VIDEO -> {
+                val ext = if (originalExt == "mov") "mov" else "mp4"
+                val m = if (ext == "mov") "video/quicktime" else "video/mp4"
+                MediaTarget(
+                    android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    "$baseName.$ext",
+                    m,
+                    "Movies/RP Tether",
+                )
+            }
+            com.example.model.MediaKind.RAW -> {
+                val ext = if (originalExt == "cr2" || originalExt == "cr3") originalExt else "cr3"
+                val uri = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                } else {
+                    android.provider.MediaStore.Files.getContentUri("external")
+                }
+                MediaTarget(uri, "$baseName.$ext", "application/octet-stream", "Download/RP Tether")
+            }
+            com.example.model.MediaKind.JPEG -> MediaTarget(
+                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                "$baseName.jpg",
+                "image/jpeg",
+                "Pictures/RP Tether",
+            )
+        }
+
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        }
+        val uri = try {
+            resolver.insert(collection, values)
+        } catch (_: Exception) {
+            null
+        } ?: return@withContext null
+
+        val ok = try {
+            val out = resolver.openOutputStream(uri) ?: return@withContext null.also {
+                runCatching { resolver.delete(uri, null, null) }
+            }
+            out.use { stream -> writer(stream) }
+        } catch (_: Exception) {
+            false
+        }
+
+        if (!ok) {
+            runCatching { resolver.delete(uri, null, null) }
+            return@withContext null
+        }
+
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            uri.toString()
+        } catch (_: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    private data class MediaTarget(
+        val collection: android.net.Uri,
+        val safeName: String,
+        val mime: String,
+        val relativePath: String,
+    )
+
     fun saveJpeg(context: Context, bytes: ByteArray, displayName: String): String? {
         return try {
             val resolver = context.contentResolver
@@ -148,7 +270,15 @@ object MediaStoreSaver {
             }
             val uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return null
-            resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return null
+            val wrote = try {
+                resolver.openOutputStream(uri)?.use { it.write(bytes); true } ?: false
+            } catch (_: Exception) {
+                false
+            }
+            if (!wrote) {
+                runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 values.clear()
                 values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
@@ -159,4 +289,175 @@ object MediaStoreSaver {
             null
         }
     }
+
+    fun saveVideo(context: Context, bytes: ByteArray, displayName: String): String? {
+        return try {
+            val resolver = context.contentResolver
+            val ext = if (displayName.endsWith(".mov", ignoreCase = true)) "mov" else "mp4"
+            val mime = if (ext == "mov") "video/quicktime" else "video/mp4"
+            val safeName = displayName.substringBeforeLast('.').ifBlank { "EOSRP_${System.currentTimeMillis()}" } + ".$ext"
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Video.Media.DISPLAY_NAME, safeName)
+                put(android.provider.MediaStore.Video.Media.MIME_TYPE, mime)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    put(android.provider.MediaStore.Video.Media.RELATIVE_PATH, "Movies/RP Tether")
+                    put(android.provider.MediaStore.Video.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = resolver.insert(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            val wrote = try {
+                resolver.openOutputStream(uri)?.use { it.write(bytes); true } ?: false
+            } catch (_: Exception) {
+                false
+            }
+            if (!wrote) {
+                runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(android.provider.MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            uri.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun loadAppMedia(context: Context): List<com.example.model.LocalMediaItem> = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val items = mutableListOf<com.example.model.LocalMediaItem>()
+
+        // 1. Videos saved by RP Tether in Movies/RP Tether
+        try {
+            val videoProjection = arrayOf(
+                android.provider.MediaStore.Video.Media._ID,
+                android.provider.MediaStore.Video.Media.DISPLAY_NAME,
+                android.provider.MediaStore.Video.Media.SIZE,
+                android.provider.MediaStore.Video.Media.DATE_MODIFIED,
+                android.provider.MediaStore.Video.Media.DURATION,
+                android.provider.MediaStore.Video.Media.WIDTH,
+                android.provider.MediaStore.Video.Media.HEIGHT,
+            )
+            val sel = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                "${android.provider.MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+            } else null
+            val args = if (sel != null) arrayOf("%RP Tether%") else null
+            resolver.query(
+                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                videoProjection,
+                sel,
+                args,
+                "${android.provider.MediaStore.Video.Media.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Video.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Video.Media.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Video.Media.SIZE)
+                val dateCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Video.Media.DATE_MODIFIED)
+                val durCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Video.Media.DURATION)
+                val wCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Video.Media.WIDTH)
+                val hCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Video.Media.HEIGHT)
+                var count = 0
+                while (cursor.moveToNext() && count < 40) {
+                    val id = cursor.getLong(idCol)
+                    val uri = android.content.ContentUris.withAppendedId(
+                        android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        id,
+                    )
+                    val size = cursor.getLong(sizeCol)
+                    if (size <= 0L) continue
+                    val thumb = loadVideoThumb(context, uri)
+                    items.add(
+                        com.example.model.LocalMediaItem(
+                            uriString = uri.toString(),
+                            filename = cursor.getString(nameCol) ?: "clip_$id.mp4",
+                            isVideo = true,
+                            sizeBytes = size,
+                            dateModifiedSec = cursor.getLong(dateCol),
+                            durationMs = cursor.getLong(durCol),
+                            width = cursor.getInt(wCol),
+                            height = cursor.getInt(hCol),
+                            thumbnail = thumb,
+                        ),
+                    )
+                    count++
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2. Photos saved by RP Tether in Pictures/RP Tether
+        try {
+            val imageProjection = arrayOf(
+                android.provider.MediaStore.Images.Media._ID,
+                android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+                android.provider.MediaStore.Images.Media.SIZE,
+                android.provider.MediaStore.Images.Media.DATE_MODIFIED,
+                android.provider.MediaStore.Images.Media.WIDTH,
+                android.provider.MediaStore.Images.Media.HEIGHT,
+            )
+            val sel = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                "${android.provider.MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+            } else null
+            val args = if (sel != null) arrayOf("%RP Tether%") else null
+            resolver.query(
+                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                imageProjection,
+                sel,
+                args,
+                "${android.provider.MediaStore.Images.Media.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media.SIZE)
+                val dateCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media.DATE_MODIFIED)
+                val wCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media.WIDTH)
+                val hCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media.HEIGHT)
+                var count = 0
+                while (cursor.moveToNext() && count < 40) {
+                    val id = cursor.getLong(idCol)
+                    val uri = android.content.ContentUris.withAppendedId(
+                        android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        id,
+                    )
+                    val size = cursor.getLong(sizeCol)
+                    if (size <= 0L) continue
+                    val thumb = FrameAnalyzer.decodeUriScaled(context, uri.toString(), maxLongEdge = 320)
+                    items.add(
+                        com.example.model.LocalMediaItem(
+                            uriString = uri.toString(),
+                            filename = cursor.getString(nameCol) ?: "photo_$id.jpg",
+                            isVideo = false,
+                            sizeBytes = size,
+                            dateModifiedSec = cursor.getLong(dateCol),
+                            width = cursor.getInt(wCol),
+                            height = cursor.getInt(hCol),
+                            thumbnail = thumb,
+                        ),
+                    )
+                    count++
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        items.sortedByDescending { it.dateModifiedSec }
+    }
+
+    private fun loadVideoThumb(context: Context, uri: android.net.Uri): Bitmap? = try {
+        val retriever = android.media.MediaMetadataRetriever()
+        retriever.setDataSource(context, uri)
+        val frame = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 240)
+        } else {
+            retriever.frameAtTime
+        }
+        retriever.release()
+        frame
+    } catch (_: Exception) {
+        null
+    }
 }
+

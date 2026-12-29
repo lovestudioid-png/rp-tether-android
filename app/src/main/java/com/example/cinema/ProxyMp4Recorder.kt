@@ -17,7 +17,14 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.Surface
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -25,12 +32,14 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 data class ProxyRecordingConfig(
     val width: Int,
     val height: Int,
-    val bitrateMbps: Int = 5,
-    val fpsHint: Int = 24,
+    val bitrateMbps: Int = 2,
+    val fpsHint: Int = ProxyVideoMath.TARGET_CFR_FPS,
     val bakeLut: Boolean = true,
     val bakeDesqueeze: Boolean = true,
     val lutLabel: String? = null,
@@ -41,6 +50,7 @@ data class ProxyRecordingResult(
     val outputUri: String,
     val durationSec: Int,
     val frameCount: Int,
+    val avgFps: Float,
     val width: Int,
     val height: Int,
     val sizeBytes: Long,
@@ -56,14 +66,17 @@ data class ProxyRecordingResult(
 
 /**
  * Pure math helpers for normalizing H.264 encoder dimensions safely across
- * hardware codecs (even / 16-aligned dimensions capped for mobile encoders).
+ * hardware codecs and computing exact constant-frame-rate (24fps CFR) timestamps.
  */
 object ProxyVideoMath {
+    const val TARGET_CFR_FPS = 24
+    const val MAX_PROXY_LONG_EDGE = 960
+
     fun computeEncoderDimensions(
         srcWidth: Int,
         srcHeight: Int,
         desqueezeFactor: Float = 1.0f,
-        maxLongEdge: Int = 1280,
+        maxLongEdge: Int = MAX_PROXY_LONG_EDGE,
     ): Pair<Int, Int> {
         val safeW = srcWidth.coerceAtLeast(16)
         val safeH = srcHeight.coerceAtLeast(16)
@@ -81,19 +94,44 @@ object ProxyVideoMath {
         val alignedH = (((outH / 16f).toInt()) * 16).coerceIn(128, maxLongEdge)
         return alignedW to alignedH
     }
+
+    /**
+     * Computes exact monotonic microsecond presentation timestamp for CFR encoding.
+     * At 24fps, frame spacing is strictly ~41,667 us (41.6667 ms).
+     */
+    fun computeCfrTimestampUs(frameIndex: Long, fps: Int = TARGET_CFR_FPS): Long {
+        val safeFps = fps.coerceIn(1, 60).toLong()
+        return (frameIndex.coerceAtLeast(0L) * 1_000_000L) / safeFps
+    }
+
+    /**
+     * Clamps proxy bitrate aggressively so low-power encoders sustain rock-solid 24fps CFR.
+     */
+    fun clampAdaptiveBitrateMbps(requestedMbps: Int): Int = requestedMbps.coerceIn(1, 6)
 }
 
 /**
- * Real hardware-assisted H.264 MP4 proxy recorder using MediaCodec Surface input
- * and MediaMuxer. Writes directly to scoped MediaStore Movies/RP Tether (zero storage
- * permissions required on Android 10+).
+ * Hardware-assisted H.264 MP4 proxy recorder with a dedicated drift-compensated
+ * 24.000 fps CFR pacing loop. Incoming USB live-view frames update an atomic slot
+ * without blocking the preview loop; the pacer ticks every 41.667ms, repeating the
+ * last available frame if USB momentarily dips below 24fps so output playback is
+ * locked at a smooth constant 24fps.
  */
 class ProxyMp4Recorder(
     private val context: Context,
     private val onLog: (String) -> Unit,
 ) {
+    private data class FrameSnapshot(
+        val bitmap: Bitmap,
+        val flipScaleX: Float,
+        val flipScaleY: Float,
+    )
+
     private val mutex = Mutex()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val pacerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val latestFrame = AtomicReference<FrameSnapshot?>(null)
+    private val encodedFrameCounter = AtomicInteger(0)
 
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
@@ -103,40 +141,60 @@ class ProxyMp4Recorder(
     private var fallbackFile: File? = null
     private var trackIndex: Int = -1
     private var muxerStarted: Boolean = false
+    @Volatile
     private var recordingActive: Boolean = false
+    private var pacerJob: Job? = null
 
     private var currentConfig: ProxyRecordingConfig? = null
     private var currentFilename: String = ""
     private var startTimeMs: Long = 0L
+    private var outputSampleIndex: Long = 0L
     private var lastPtsUs: Long = -1L
-    private var encodedFrameCount: Int = 0
     private var bytesWritten: Long = 0L
+    @Volatile
+    private var measuredFps: Float = ProxyVideoMath.TARGET_CFR_FPS.toFloat()
 
     val isRecording: Boolean
         get() = recordingActive
 
-    suspend fun start(config: ProxyRecordingConfig): Result<String> = mutex.withLock {
+    val currentFrameCount: Int
+        get() = encodedFrameCounter.get()
+
+    val currentFps: Float
+        get() = measuredFps
+
+    /**
+     * Lock-free frame submission from Live View loop. Never stalls USB reads on H.264 encode.
+     */
+    fun submitFrame(
+        bitmap: Bitmap,
+        flipScaleX: Float = 1f,
+        flipScaleY: Float = 1f,
+    ) {
+        if (!recordingActive || bitmap.isRecycled) return
+        latestFrame.set(FrameSnapshot(bitmap, flipScaleX, flipScaleY))
+    }
+
+    suspend fun start(
+        config: ProxyRecordingConfig,
+        initialBitmap: Bitmap? = null,
+        initialFlipX: Float = 1f,
+        initialFlipY: Float = 1f,
+    ): Result<String> = mutex.withLock {
         withContext(Dispatchers.IO) {
             if (recordingActive) {
                 return@withContext Result.success(currentFilename)
             }
             try {
+                val targetFps = ProxyVideoMath.TARGET_CFR_FPS
+                val safeBitrateMbps = ProxyVideoMath.clampAdaptiveBitrateMbps(config.bitrateMbps)
+                val effectiveConfig = config.copy(fpsHint = targetFps, bitrateMbps = safeBitrateMbps)
+
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val suffix = config.lutLabel?.replace(Regex("[^a-zA-Z0-9]"), "")?.take(10)?.ifBlank { null }
+                val suffix = effectiveConfig.lutLabel?.replace(Regex("[^a-zA-Z0-9]"), "")?.take(10)?.ifBlank { null }
                 val filename = if (suffix != null) "EOSRP_PROXY_${suffix}_$stamp.mp4" else "EOSRP_PROXY_$stamp.mp4"
 
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, config.width, config.height).apply {
-                    setInteger(
-                        MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                    )
-                    setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateMbps.coerceIn(1, 16) * 1_000_000)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, config.fpsHint.coerceIn(10, 30))
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                }
-
-                val mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val mediaCodec = configureCodec(effectiveConfig, safeBitrateMbps, targetFps)
                 val surface = mediaCodec.createInputSurface()
                 mediaCodec.start()
 
@@ -144,17 +202,27 @@ class ProxyMp4Recorder(
                 codec = mediaCodec
                 inputSurface = surface
                 muxer = createdMuxer
-                currentConfig = config
+                currentConfig = effectiveConfig
                 currentFilename = filename
                 trackIndex = -1
                 muxerStarted = false
-                recordingActive = true
                 startTimeMs = System.currentTimeMillis()
+                outputSampleIndex = 0L
                 lastPtsUs = -1L
-                encodedFrameCount = 0
                 bytesWritten = 0L
+                encodedFrameCounter.set(0)
+                measuredFps = targetFps.toFloat()
 
-                onLog("Proxy MP4 started: $filename (${config.width}x${config.height} @ ${config.bitrateMbps}Mbps)")
+                if (initialBitmap != null && !initialBitmap.isRecycled) {
+                    latestFrame.set(FrameSnapshot(initialBitmap, initialFlipX, initialFlipY))
+                } else {
+                    latestFrame.set(null)
+                }
+
+                recordingActive = true
+                startPacerLoop(effectiveConfig)
+
+                onLog("Proxy 24fps CFR started: $filename (${effectiveConfig.width}x${effectiveConfig.height} @ ${safeBitrateMbps}Mbps)")
                 Result.success(filename)
             } catch (e: Exception) {
                 releaseInternal(deleteIncomplete = true)
@@ -165,40 +233,99 @@ class ProxyMp4Recorder(
         }
     }
 
-    /**
-     * Submits a single live preview frame (already LUT-graded if bakeLut is enabled)
-     * onto the H.264 encoder surface with optional flip mirroring.
-     */
-    suspend fun encodeFrame(
-        bitmap: Bitmap,
-        flipScaleX: Float = 1f,
-        flipScaleY: Float = 1f,
-    ): Int = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            if (!recordingActive) return@withContext encodedFrameCount
-            val surface = inputSurface ?: return@withContext encodedFrameCount
-            val cfg = currentConfig ?: return@withContext encodedFrameCount
+    private fun configureCodec(config: ProxyRecordingConfig, bitrateMbps: Int, targetFps: Int): MediaCodec {
+        val baseFormat = { withTuning: Boolean ->
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, config.width, config.height).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateMbps * 1_000_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                if (withTuning) {
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time encoding priority
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
+                    }
+                }
+            }
+        }
+
+        val mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        return try {
+            mediaCodec.configure(baseFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            mediaCodec
+        } catch (_: Exception) {
+            mediaCodec.reset()
+            mediaCodec.configure(baseFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            mediaCodec
+        }
+    }
+
+    private fun startPacerLoop(config: ProxyRecordingConfig) {
+        pacerJob?.cancel()
+        val targetFps = ProxyVideoMath.TARGET_CFR_FPS
+        val frameIntervalNs = 1_000_000_000L / targetFps.toLong()
+        pacerJob = pacerScope.launch {
+            var nextTickNs = System.nanoTime()
+            var windowStartNs = nextTickNs
+            var windowFrames = 0
+
+            while (isActive && recordingActive) {
+                val snapshot = latestFrame.get()
+                if (snapshot != null && !snapshot.bitmap.isRecycled) {
+                    drawAndDrainFrame(config, snapshot)
+                    windowFrames++
+                }
+
+                val nowNs = System.nanoTime()
+                val windowElapsedNs = nowNs - windowStartNs
+                if (windowElapsedNs >= 1_000_000_000L) {
+                    measuredFps = (windowFrames * 1_000_000_000f) / windowElapsedNs.toFloat()
+                    windowFrames = 0
+                    windowStartNs = nowNs
+                }
+
+                nextTickNs += frameIntervalNs
+                val sleepMs = (nextTickNs - System.nanoTime()) / 1_000_000L
+                when {
+                    sleepMs > 1L -> delay(sleepMs)
+                    sleepMs < -frameIntervalNs / 500_000L -> {
+                        // Reset anchor if system GC/OS paused severely so we don't burst frames
+                        nextTickNs = System.nanoTime()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun drawAndDrainFrame(config: ProxyRecordingConfig, snapshot: FrameSnapshot) {
+        val surface = inputSurface ?: return
+        try {
+            val canvas: Canvas = surface.lockCanvas(null)
             try {
-                val canvas: Canvas = surface.lockCanvas(null)
-                try {
-                    canvas.drawColor(Color.BLACK)
-                    if (flipScaleX != 1f || flipScaleY != 1f) {
+                canvas.drawColor(Color.BLACK)
+                val bmp = snapshot.bitmap
+                if (!bmp.isRecycled) {
+                    if (snapshot.flipScaleX != 1f || snapshot.flipScaleY != 1f) {
                         canvas.save()
-                        canvas.scale(flipScaleX, flipScaleY, cfg.width / 2f, cfg.height / 2f)
-                        canvas.drawBitmap(bitmap, null, Rect(0, 0, cfg.width, cfg.height), paint)
+                        canvas.scale(snapshot.flipScaleX, snapshot.flipScaleY, config.width / 2f, config.height / 2f)
+                        canvas.drawBitmap(bmp, null, Rect(0, 0, config.width, config.height), paint)
                         canvas.restore()
                     } else {
-                        canvas.drawBitmap(bitmap, null, Rect(0, 0, cfg.width, cfg.height), paint)
+                        canvas.drawBitmap(bmp, null, Rect(0, 0, config.width, config.height), paint)
                     }
-                } finally {
-                    surface.unlockCanvasAndPost(canvas)
                 }
-                encodedFrameCount++
-                drainEncoder(endOfStream = false)
-            } catch (e: Exception) {
-                onLog("Proxy frame encode warning: ${e.message}")
+            } finally {
+                surface.unlockCanvasAndPost(canvas)
             }
-            encodedFrameCount
+            encodedFrameCounter.incrementAndGet()
+            drainEncoder(endOfStream = false, targetFps = config.fpsHint)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
         }
     }
 
@@ -206,14 +333,24 @@ class ProxyMp4Recorder(
         withContext(Dispatchers.IO) {
             if (!recordingActive) return@withContext null
             recordingActive = false
+            val job = pacerJob
+            pacerJob = null
+            job?.cancel()
+            try {
+                job?.join()
+            } catch (_: Exception) {
+            }
+
             val cfg = currentConfig
             val filename = currentFilename
-            val frames = encodedFrameCount
-            val durationSec = ((System.currentTimeMillis() - startTimeMs) / 1000L).toInt().coerceAtLeast(1)
+            val frames = encodedFrameCounter.get()
+            val durationMs = (System.currentTimeMillis() - startTimeMs).coerceAtLeast(1L)
+            val durationSec = (durationMs / 1000L).toInt().coerceAtLeast(1)
+            val avgFps = (frames * 1000f / durationMs).coerceIn(0f, 30f)
 
             try {
                 codec?.signalEndOfInputStream()
-                drainEncoder(endOfStream = true)
+                drainEncoder(endOfStream = true, targetFps = cfg?.fpsHint ?: ProxyVideoMath.TARGET_CFR_FPS)
             } catch (e: Exception) {
                 onLog("Proxy drain warning: ${e.message}")
             }
@@ -246,12 +383,13 @@ class ProxyMp4Recorder(
                 outputUri = finalUriStr,
                 durationSec = durationSec,
                 frameCount = frames,
+                avgFps = avgFps,
                 width = cfg.width,
                 height = cfg.height,
                 sizeBytes = actualSize,
                 lutLabel = cfg.lutLabel,
             )
-            onLog("Proxy MP4 saved: $filename ($frames frames, ${result.sizeLabel})")
+            onLog("Proxy MP4 saved: $filename ($frames frames, ${String.format("%.1f", avgFps)}fps, ${result.sizeLabel})")
             result
         }
     }
@@ -280,14 +418,14 @@ class ProxyMp4Recorder(
         }
     }
 
-    private fun drainEncoder(endOfStream: Boolean) {
+    private fun drainEncoder(endOfStream: Boolean, targetFps: Int) {
         val encoder = codec ?: return
         val m = muxer ?: return
         val bufferInfo = MediaCodec.BufferInfo()
         val timeoutUs = if (endOfStream) 10_000L else 0L
 
         var attempts = 0
-        while (attempts < 40) {
+        while (attempts < 48) {
             attempts++
             val status = encoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
             when {
@@ -309,14 +447,16 @@ class ProxyMp4Recorder(
                     ) {
                         encodedData.position(bufferInfo.offset)
                         encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                        // Enforce strictly monotonic timestamps for reliable MP4 playback
-                        val safePts = if (bufferInfo.presentationTimeUs <= lastPtsUs) {
-                            lastPtsUs + 33_333L
+                        // Strictly enforce exact 24fps CFR monotonic presentation timestamps
+                        val cfrPts = ProxyVideoMath.computeCfrTimestampUs(outputSampleIndex, targetFps)
+                        val safePts = if (cfrPts <= lastPtsUs) {
+                            lastPtsUs + (1_000_000L / targetFps.coerceIn(1, 60).toLong())
                         } else {
-                            bufferInfo.presentationTimeUs
+                            cfrPts
                         }
                         bufferInfo.presentationTimeUs = safePts
                         lastPtsUs = safePts
+                        outputSampleIndex++
                         m.writeSampleData(trackIndex, encodedData, bufferInfo)
                         bytesWritten += bufferInfo.size
                     }
@@ -370,6 +510,7 @@ class ProxyMp4Recorder(
             }
         }
 
+        latestFrame.set(null)
         codec = null
         inputSurface = null
         muxer = null

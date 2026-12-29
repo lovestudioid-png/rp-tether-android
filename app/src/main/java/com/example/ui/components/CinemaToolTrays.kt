@@ -44,6 +44,7 @@ import com.example.cinema.CinemaLut
 import com.example.cinema.ImageFlipMode
 import com.example.cinema.LutEngine
 import com.example.cinema.ScopeMode
+import com.example.cinema.ScopeSize
 import com.example.data.MonitorPreferences
 import com.example.ui.theme.ControlHousing
 import com.example.ui.theme.EtchedSilver
@@ -195,6 +196,7 @@ fun LutControlTray(
 fun CinemaToolsTray(
     preferences: MonitorPreferences,
     onSetScopeMode: (ScopeMode) -> Unit,
+    onSetScopeSize: (ScopeSize) -> Unit,
     onToggleFalseColor: () -> Unit,
     onToggleBlueOnly: () -> Unit,
     onToggleSafeZones: () -> Unit,
@@ -208,6 +210,44 @@ fun CinemaToolsTray(
         modifier = Modifier.padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        // Aspect Ratio Guide (top-level so framelines are immediately visible)
+        TrayChipRow(
+            title = "Aspect Ratio Guide (Monitor)",
+            items = AspectMatte.displayOrder,
+            label = { it.label },
+            isSelected = { it == preferences.aspectMatte },
+            activeColor = OpticalCyan,
+            onSelect = onSetAspectMatte,
+        )
+
+        if (preferences.aspectMatte != AspectMatte.NONE) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val pct = (preferences.matteOpacity * 100).roundToInt()
+                Text(
+                    text = if (pct <= 1) "Lines Only" else "Matte $pct%",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 11.sp,
+                    color = EtchedSilver,
+                    modifier = Modifier.width(74.dp),
+                )
+                Slider(
+                    value = preferences.matteOpacity,
+                    onValueChange = onSetMatteOpacity,
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = OpticalCyan,
+                        activeTrackColor = OpticalCyan,
+                        inactiveTrackColor = HairlineBorder,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
         // Scopes selector
         TrayChipRow(
             title = "Video Scope",
@@ -216,6 +256,15 @@ fun CinemaToolsTray(
             isSelected = { it == preferences.scopeMode },
             activeColor = FocusGreen,
             onSelect = onSetScopeMode,
+        )
+
+        TrayChipRow(
+            title = "Scope Size",
+            items = ScopeSize.entries,
+            label = { it.label },
+            isSelected = { it == preferences.scopeSize },
+            activeColor = FocusGreen,
+            onSelect = onSetScopeSize,
         )
 
         // Exposure Assist toggles
@@ -243,43 +292,6 @@ fun CinemaToolsTray(
             activeColor = ExposureAmber,
             onSelect = onSetZebraIre,
         )
-
-        // Cinema Aspect Ratio Mattes
-        TrayChipRow(
-            title = "Frame Line Matte",
-            items = AspectMatte.entries,
-            label = { it.label },
-            isSelected = { it == preferences.aspectMatte },
-            activeColor = OpticalCyan,
-            onSelect = onSetAspectMatte,
-        )
-
-        if (preferences.aspectMatte != AspectMatte.NONE) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Matte ${(preferences.matteOpacity * 100).roundToInt()}%",
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.sp,
-                    color = EtchedSilver,
-                    modifier = Modifier.width(68.dp),
-                )
-                Slider(
-                    value = preferences.matteOpacity,
-                    onValueChange = onSetMatteOpacity,
-                    valueRange = 0.25f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = OpticalCyan,
-                        activeTrackColor = OpticalCyan,
-                        inactiveTrackColor = HairlineBorder,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
 
         // Anamorphic De-Squeeze
         TrayChipRow(

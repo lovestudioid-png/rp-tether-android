@@ -1,6 +1,8 @@
 {
-  "name": "RP Tether",
-  "description": "Live view preview and USB-C PTP camera controller for Canon EOS RP with exposure dials, focus peaking, histogram, SD gallery, and intervalometer.",
+  "name": "Remix EOS RP USB Controller",
+  "description": "Preview, monitor, and control your Canon EOS RP camera directly via USB-C connection.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
