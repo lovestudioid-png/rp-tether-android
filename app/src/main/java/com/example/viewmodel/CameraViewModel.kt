@@ -1563,6 +1563,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         afJob = viewModelScope.launch {
             propertyWriteMutex.withLock {
                 isAfBusy.set(true)
+                var isRec = _uiState.value.isRecordingVideo
                 try {
                     // Brief yield so any in-flight EVF read releases the USB mutex cleanly
                     delay(30L)
@@ -1570,7 +1571,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     val flip = preferences.value.flipMode
                     val camNx = if (flip.scaleX < 0f) 1f - nx else nx
                     val camNy = if (flip.scaleY < 0f) 1f - ny else ny
-                    val isRec = _uiState.value.isRecordingVideo
+                    isRec = isRec || _uiState.value.isRecordingVideo
                     val posOk = controller.setLiveViewAfPosition(camNx, camNy, isRecording = isRec)
                     val isManualFocus = _uiState.value.params.afModeCode == 0x03
                     val afOk = if (isManualFocus || isRec) {
