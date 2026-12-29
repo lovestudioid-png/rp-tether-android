@@ -94,7 +94,7 @@ object CanonEosConstants {
     const val DPC_EOS_COLOR_TEMP = 0xD10A
     const val DPC_EOS_WB_SHIFT_AB = 0xD10B
     const val DPC_EOS_WB_SHIFT_GM = 0xD10C
-    const val DPC_EOS_HIGH_ISO_NR = 0xD10E
+    const val DPC_EOS_HIGH_ISO_NR = 0xD178
     const val DPC_EOS_PICTURE_STYLE = 0xD110
     const val DPC_EOS_BATTERY_LEVEL = 0xD111
     const val DPC_EOS_COLOR_SPACE = 0xD10F
@@ -391,11 +391,13 @@ object CanonEosConstants {
         EnumOption(0x03, "1:1"),
     )
 
+    // Verified against libgphoto2 canon-eos-r.txt (0xD178 suppval: [3, 1, 0, 2, 4])
     val HIGH_ISO_NR_OPTIONS = listOf(
-        EnumOption(0x00, "Off"),
+        EnumOption(0x03, "Off"),
         EnumOption(0x01, "Low"),
-        EnumOption(0x02, "Standard"),
-        EnumOption(0x03, "High"),
+        EnumOption(0x00, "Standard"),
+        EnumOption(0x02, "High"),
+        EnumOption(0x04, "Multi-Shot"),
     )
 
     val AUTO_POWER_OFF_OPTIONS = listOf(

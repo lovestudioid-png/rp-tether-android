@@ -144,7 +144,7 @@ data class CameraParameters(
     val movieParamCode: Int = 0x0201,  // 1080 24p (legacy fallback)
     val movieSoundCode: Int = 0x00,    // Auto
     val aspectRatioCode: Int = 0x00,   // 3:2
-    val highIsoNrCode: Int = 0x02,     // Standard
+    val highIsoNrCode: Int = 0x00,     // Standard (Canon 0xD178)
     val autoPowerOffSec: Int = 240,    // 4m
     val dofPreviewOn: Boolean = false,
     val driveModeCode: Int = 0x00,     // Single
@@ -174,6 +174,7 @@ data class CameraParameters(
     val availableAfModes: List<Int> = emptyList(),
     val availableEvfAfModes: List<Int> = emptyList(),
     val availableAspectRatios: List<Int> = emptyList(),
+    val availableHighIsoNrs: List<Int> = emptyList(),
 ) {
     val apertureLabel: String get() = CanonEosConstants.formatAperture(apertureCode)
     val shutterLabel: String get() = CanonEosConstants.formatShutter(shutterCode)

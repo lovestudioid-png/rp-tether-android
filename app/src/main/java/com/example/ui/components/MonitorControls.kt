@@ -553,7 +553,9 @@ fun FloatingParameterDialTray(
                             Box(modifier = Modifier.weight(1f)) {
                                 MinimalDialRow(
                                     title = "HIGH ISO NR",
-                                    options = CanonEosConstants.HIGH_ISO_NR_OPTIONS,
+                                    options = mergeOptions(CanonEosConstants.HIGH_ISO_NR_OPTIONS, uiState.params.availableHighIsoNrs) {
+                                        CanonEosConstants.formatHighIsoNr(it)
+                                    },
                                     selectedCode = uiState.params.highIsoNrCode,
                                     lockedReason = caps.highIsoNr.lockReason,
                                     onSelect = onSetHighIsoNr,
@@ -598,7 +600,9 @@ fun FloatingParameterDialTray(
                             Box(modifier = Modifier.weight(1f)) {
                                 MinimalDialRow(
                                     title = "HIGH ISO NR",
-                                    options = CanonEosConstants.HIGH_ISO_NR_OPTIONS,
+                                    options = mergeOptions(CanonEosConstants.HIGH_ISO_NR_OPTIONS, uiState.params.availableHighIsoNrs) {
+                                        CanonEosConstants.formatHighIsoNr(it)
+                                    },
                                     selectedCode = uiState.params.highIsoNrCode,
                                     lockedReason = caps.highIsoNr.lockReason,
                                     onSelect = onSetHighIsoNr,

@@ -940,6 +940,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     CanonEosConstants.DPC_EOS_MOVIE_PARAM2,
                     CanonEosConstants.DPC_EOS_MOVIE_PARAM3,
                     CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
+                    CanonEosConstants.DPC_EOS_HIGH_ISO_NR,
                 )
             ) {
                 val hexList = list.take(12).joinToString(",") { "0x${it.toString(16).uppercase()}" }
@@ -958,6 +959,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 CanonEosConstants.DPC_EOS_AF_MODE -> p.copy(availableAfModes = list)
                 CanonEosConstants.DPC_EOS_EVF_AF_MODE -> p.copy(availableEvfAfModes = list)
                 CanonEosConstants.DPC_EOS_ASPECT_RATIO -> p.copy(availableAspectRatios = list)
+                CanonEosConstants.DPC_EOS_HIGH_ISO_NR -> p.copy(availableHighIsoNrs = list)
                 else -> p
             }
         }
