@@ -10,11 +10,12 @@ import kotlin.math.sign
  */
 enum class FocusWheelSpeed(
     val label: String,
+    val shortLabel: String,
     val pxPerNotch: Float,
 ) {
-    FINE("FINE", 34f),
-    NORMAL("NORM", 22f),
-    FAST("FAST", 14f),
+    FINE("FINE", "F", 34f),
+    NORMAL("NORM", "N", 24f),
+    FAST("FAST", "HI", 16f),
 }
 
 data class FocusDriveDecision(
@@ -23,15 +24,32 @@ data class FocusDriveDecision(
 )
 
 /**
- * Pure Kotlin math translating accumulated horizontal wheel drag notches
+ * Pure Kotlin math translating accumulated follow-focus wheel drag notches
  * into smooth, non-flooding Canon EOS OC_EOS_DRIVE_LENS commands.
  * Positive notches drive toward infinity (FAR); negative toward macro (NEAR).
  */
 object FocusWheelMath {
-    const val DEFAULT_MAX_PENDING_NOTCHES = 24
+    const val DEFAULT_MAX_PENDING_NOTCHES = 16
 
     fun clampPending(value: Int, maxAbs: Int = DEFAULT_MAX_PENDING_NOTCHES): Int =
         value.coerceIn(-maxAbs, maxAbs)
+
+    /**
+     * Merges a new drag delta with any pending notches.
+     * Reversing direction immediately flushes opposing backlog so the lens
+     * never overshoots or hunts backward after you stop or change direction.
+     */
+    fun mergePending(
+        current: Int,
+        delta: Int,
+        maxAbs: Int = DEFAULT_MAX_PENDING_NOTCHES,
+    ): Int {
+        if (delta == 0) return clampPending(current, maxAbs)
+        if (current != 0 && current.sign != delta.sign) {
+            return clampPending(delta, maxAbs)
+        }
+        return clampPending(current + delta, maxAbs)
+    }
 
     fun nextDriveStep(
         pendingNotches: Int,
@@ -44,12 +62,11 @@ object FocusWheelMath {
         val (stepSize, consumeMag) = when (speed) {
             FocusWheelSpeed.FINE -> 1 to 1
             FocusWheelSpeed.NORMAL -> when {
-                mag >= 6 -> 3 to 4
-                mag >= 3 -> 2 to 2
+                mag >= 4 -> 2 to 2
                 else -> 1 to 1
             }
             FocusWheelSpeed.FAST -> when {
-                mag >= 3 -> 3 to 3
+                mag >= 4 -> 3 to 3
                 mag >= 2 -> 2 to 2
                 else -> 1 to 1
             }

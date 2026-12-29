@@ -112,8 +112,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val propertyWriteMutex = Mutex()
     private val pendingFocusNotches = java.util.concurrent.atomic.AtomicInteger(0)
     private var focusDriveJob: Job? = null
+    private var mfAfSyncJob: Job? = null
     @Volatile
     private var lastAfDisabledBannerMs: Long = 0L
+    @Volatile
+    private var autoEnabledPeakingForMf: Boolean = false
+    @Volatile
+    private var pausedServoAfForMf: Boolean = false
+    @Volatile
+    private var pausedContinuousAfForMf: Boolean = false
+    @Volatile
+    private var lastServoAfValue: Int? = null
+    @Volatile
+    private var lastContinuousAfValue: Int? = null
     @Volatile
     private var activeDestination: AppDestination = AppDestination.MONITOR
     @Volatile
@@ -842,6 +853,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 CanonEosConstants.DPC_EOS_METERING_MODE -> p.copy(meteringModeCode = u.value)
                 CanonEosConstants.DPC_EOS_AF_MODE -> p.copy(afModeCode = u.value)
                 CanonEosConstants.DPC_EOS_EVF_AF_MODE -> p.copy(evfAfModeCode = u.value)
+                CanonEosConstants.DPC_EOS_MOVIE_SERVO_AF -> {
+                    lastServoAfValue = u.value
+                    p
+                }
+                CanonEosConstants.DPC_EOS_CONTINUOUS_AF -> {
+                    lastContinuousAfValue = u.value
+                    p
+                }
                 CanonEosConstants.DPC_EOS_AE_MODE_DIAL -> {
                     val dialFromCore = EosRpDialTracker.standardCoreMode(u.value)
                     if (dialFromCore != null) {
@@ -1043,6 +1062,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun applyEventBatch(batch: PtpProtocol.EosEventBatch, allowModeRefresh: Boolean = true) {
+        val prevAfDisabled = _uiState.value.isAfDisabled
         val prevDial = _uiState.value.params.dialMode
         val prevIsVideo = _uiState.value.params.isVideoMode
         val updatedParams = applyBatchToParams(_uiState.value.params, batch)
@@ -1071,6 +1091,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 isRecordingVideo = nextRecordingVideo,
                 recordingElapsedSec = if (nextRecordingVideo && !wasRecordingVideo) 0 else state.recordingElapsedSec,
             )
+        }
+
+        val nextAfDisabled = _uiState.value.isAfDisabled
+        if (nextAfDisabled != prevAfDisabled) {
+            syncManualFocusSideEffects(nextAfDisabled)
         }
 
         // Reflect physical camera AF confirmation in Protocol Log
@@ -1306,8 +1331,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showBanner("Settings locked — tap Lock icon to unlock")
             return
         }
-        _uiState.update {
-            it.copy(activeDial = if (it.activeDial == dial) ActiveDial.NONE else dial)
+        val prevDisabled = _uiState.value.isAfDisabled
+        val nextDial = if (_uiState.value.activeDial == dial) ActiveDial.NONE else dial
+        _uiState.update { it.copy(activeDial = nextDial) }
+        val nextDisabled = _uiState.value.isAfDisabled
+        if (nextDisabled != prevDisabled) {
+            syncManualFocusSideEffects(nextDisabled)
         }
     }
 
@@ -1500,9 +1529,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setDriveMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_DRIVE_MODE, code) { it.copy(driveModeCode = code) }
     fun setMeteringMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_METERING_MODE, code) { it.copy(meteringModeCode = code) }
     fun setAfMode(code: Int) {
+        val prevDisabled = _uiState.value.isAfDisabled
         if (code == 0x03) {
             afJob?.cancel()
             _uiState.update { it.copy(isHalfPressed = false, afConfirmed = null) }
+            syncManualFocusSideEffects(true)
+        } else if (prevDisabled && !_uiState.value.manualFocusLock && _uiState.value.activeDial != ActiveDial.FOCUS) {
+            syncManualFocusSideEffects(false)
         }
         writeProperty(CanonEosConstants.DPC_EOS_AF_MODE, code) { it.copy(afModeCode = code) }
     }
@@ -1771,21 +1804,116 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleManualFocusLock() {
+        val prevDisabled = _uiState.value.isAfDisabled
         val next = !_uiState.value.manualFocusLock
         if (next) {
             afJob?.cancel()
             _uiState.update { it.copy(manualFocusLock = true, isHalfPressed = false, afConfirmed = null) }
-            showBanner("MF Lock ON — all AF disabled")
+            showBanner("MF Lock ON — AF & Servo AF paused")
         } else {
             _uiState.update { it.copy(manualFocusLock = false) }
             showBanner(if (_uiState.value.params.isManualFocus) "Body is in MF — switch lens/menu to AF" else "MF Lock OFF — AF re-enabled")
         }
+        val nextDisabled = _uiState.value.isAfDisabled
+        if (nextDisabled != prevDisabled) {
+            syncManualFocusSideEffects(nextDisabled)
+        }
     }
 
     /**
-     * Accumulates horizontal drag notches from FocusWheelDeck and drives the lens
-     * sequentially via OC_EOS_DRIVE_LENS with small inter-step yields so Live View
-     * streams smoothly and the EOS RP never floods on BUSY.
+     * Automatically engages/releases camera & monitor assists for Manual Focus:
+     *  - Auto-enables Focus Peaking on entering MF (restores on exit if user didn't override it).
+     *  - Pauses Canon Movie Servo AF (0xD179) & Continuous AF (0xD1C9) so the lens stops
+     *    hunting/breathing against manual wheel pulls, and restores them on exit.
+     */
+    private fun syncManualFocusSideEffects(mfActive: Boolean) {
+        if (mfActive) {
+            afJob?.cancel()
+            _uiState.update { it.copy(isHalfPressed = false, afConfirmed = null) }
+            if (!preferences.value.showFocusPeaking) {
+                autoEnabledPeakingForMf = true
+                viewModelScope.launch { prefsRepo.setShowFocusPeaking(true) }
+            }
+            if (_uiState.value.isConnected) {
+                mfAfSyncJob?.cancel()
+                mfAfSyncJob = viewModelScope.launch {
+                    propertyWriteMutex.withLock {
+                        if (!pausedServoAfForMf && lastServoAfValue != 0) {
+                            val r = controller.setPropertyDetailed(
+                                CanonEosConstants.DPC_EOS_MOVIE_SERVO_AF,
+                                0,
+                                reUnlockAfter = true,
+                                allowBusyRecovery = false,
+                            )
+                            if (r.ok) {
+                                pausedServoAfForMf = true
+                                appendLog("MF: Movie Servo AF paused (0xD179=0)")
+                            }
+                        }
+                        if (!pausedContinuousAfForMf && lastContinuousAfValue == 1) {
+                            val r = controller.setPropertyDetailed(
+                                CanonEosConstants.DPC_EOS_CONTINUOUS_AF,
+                                0,
+                                reUnlockAfter = true,
+                                allowBusyRecovery = false,
+                            )
+                            if (r.ok) {
+                                pausedContinuousAfForMf = true
+                                appendLog("MF: Continuous AF paused (0xD1C9=0)")
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            pendingFocusNotches.set(0)
+            if (autoEnabledPeakingForMf) {
+                autoEnabledPeakingForMf = false
+                viewModelScope.launch { prefsRepo.setShowFocusPeaking(false) }
+            }
+            if (_uiState.value.isConnected && (pausedServoAfForMf || pausedContinuousAfForMf)) {
+                val restoreServo = pausedServoAfForMf
+                val restoreCont = pausedContinuousAfForMf
+                pausedServoAfForMf = false
+                pausedContinuousAfForMf = false
+                mfAfSyncJob?.cancel()
+                mfAfSyncJob = viewModelScope.launch {
+                    propertyWriteMutex.withLock {
+                        if (restoreServo) {
+                            val r = controller.setPropertyDetailed(
+                                CanonEosConstants.DPC_EOS_MOVIE_SERVO_AF,
+                                1,
+                                reUnlockAfter = true,
+                                allowBusyRecovery = false,
+                            )
+                            if (r.ok) appendLog("AF: Movie Servo AF restored (0xD179=1)")
+                        }
+                        if (restoreCont) {
+                            val r = controller.setPropertyDetailed(
+                                CanonEosConstants.DPC_EOS_CONTINUOUS_AF,
+                                1,
+                                reUnlockAfter = true,
+                                allowBusyRecovery = false,
+                            )
+                            if (r.ok) appendLog("AF: Continuous AF restored (0xD1C9=1)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Immediately stops queued focus steps when the user lifts their finger off the wheel,
+     * eliminating inertia tail / post-drag focus breathing.
+     */
+    fun onFocusWheelRelease() {
+        pendingFocusNotches.set(0)
+    }
+
+    /**
+     * Accumulates vertical drag notches from VerticalFocusWheelRail and drives the lens
+     * sequentially via OC_EOS_DRIVE_LENS. Reversing direction flushes opposing backlog.
      */
     fun onFocusWheelDelta(notches: Int) {
         if (notches == 0) return
@@ -1795,7 +1923,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (!_uiState.value.isConnected) return
         pendingFocusNotches.updateAndGet { current ->
-            FocusWheelMath.clampPending(current + notches)
+            FocusWheelMath.mergePending(current, notches)
         }
         startFocusDriveWorker()
     }
@@ -2331,7 +2459,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     // Preferences & Cinema Controls
     fun setGridMode(mode: GridOverlayMode) = viewModelScope.launch { prefsRepo.setGridMode(mode) }
     fun setShowHistogram(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowHistogram(enabled) }
-    fun setShowFocusPeaking(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowFocusPeaking(enabled) }
+    fun setShowFocusPeaking(enabled: Boolean) {
+        autoEnabledPeakingForMf = false
+        viewModelScope.launch { prefsRepo.setShowFocusPeaking(enabled) }
+    }
     fun setShowZebra(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowZebra(enabled) }
     fun setZebraIreThreshold(ire: Int) = viewModelScope.launch { prefsRepo.setZebraIreThreshold(ire) }
     fun setShowLevelLine(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowLevelLine(enabled) }

@@ -305,6 +305,7 @@ internal fun VerticalMonitorLayout(
     onSetEvfAfMode: (Int) -> Unit,
     onDriveLens: (Int) -> Unit,
     onFocusWheelDelta: (Int) -> Unit = {},
+    onFocusWheelRelease: () -> Unit = {},
     onSetFocusWheelSpeed: (com.example.usb.FocusWheelSpeed) -> Unit = {},
     onToggleManualFocusLock: () -> Unit = {},
     onResyncSettings: () -> Unit,
@@ -363,7 +364,6 @@ internal fun VerticalMonitorLayout(
     val isBottomToolDrawerOpen = uiState.activeDial in setOf(
         ActiveDial.LUT,
         ActiveDial.CINEMA,
-        ActiveDial.FOCUS,
         ActiveDial.QUICK,
     )
 
@@ -839,6 +839,30 @@ internal fun VerticalMonitorLayout(
                             }
                         }
                     }
+                }
+
+                // Slim vertical right-side Manual Focus wheel rail (keeps preview unobstructed!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !uiState.cleanHudMode && uiState.activeDial == ActiveDial.FOCUS,
+                    enter = androidx.compose.animation.slideInHorizontally { it } + fadeIn(),
+                    exit = androidx.compose.animation.slideOutHorizontally { it } + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .padding(top = 42.dp, bottom = 6.dp),
+                ) {
+                    com.example.ui.components.VerticalFocusWheelRail(
+                        uiState = uiState,
+                        focusPeakingActive = preferences.showFocusPeaking,
+                        onFocusWheelDelta = onFocusWheelDelta,
+                        onFocusWheelRelease = onFocusWheelRelease,
+                        onSetFocusWheelSpeed = onSetFocusWheelSpeed,
+                        onToggleManualFocusLock = onToggleManualFocusLock,
+                        onDriveLens = onDriveLens,
+                        onTogglePeaking = onTogglePeaking,
+                        onCycleZoom = onCycleZoom,
+                        onClose = { onSelectDial(ActiveDial.FOCUS) },
+                    )
                 }
 
                 // Mechanical shutter blackout flash

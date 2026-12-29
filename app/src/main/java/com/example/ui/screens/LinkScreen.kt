@@ -825,7 +825,7 @@ fun LinkScreen(
                                         "Log empty"
                                     } else {
                                         buildString {
-                                            appendLine("RP Tether v2.2.5 PTP Log (${uiState.protocolLogs.size} lines)")
+                                            appendLine("RP Tether v2.2.6 PTP Log (${uiState.protocolLogs.size} lines)")
                                             uiState.protocolLogs.asReversed().forEach { entry ->
                                                 appendLine("[${entry.timestamp}] ${entry.message}")
                                             }

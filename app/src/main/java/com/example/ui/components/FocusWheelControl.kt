@@ -3,14 +3,15 @@ package com.example.ui.components
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,6 +20,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material3.Icon
@@ -60,17 +64,363 @@ import com.example.usb.FocusWheelSpeed
 import kotlin.math.abs
 
 /**
- * Cinema-style Manual Focus deck combining:
- *  - Explicit AF OFF / MF Lock indicator & toggle
- *  - Speed presets (FINE / NORM / FAST)
- *  - Knurled horizontal drag wheel with haptic notch detents
- *  - Compact single-tap micro/macro step buttons plus PEAK & MAG quick pills
+ * Slim vertical right-side cinema follow-focus wheel rail (56dp wide) that keeps
+ * the live preview almost 100% unobstructed while pulling manual focus.
+ * Drag UP -> ∞ FAR; drag DOWN -> NEAR.
+ * Immediately flushes pending lens steps on finger lift to eliminate overshoot/breathing.
+ */
+@Composable
+fun VerticalFocusWheelRail(
+    uiState: CameraUiState,
+    focusPeakingActive: Boolean,
+    onFocusWheelDelta: (Int) -> Unit,
+    onFocusWheelRelease: () -> Unit,
+    onSetFocusWheelSpeed: (FocusWheelSpeed) -> Unit,
+    onToggleManualFocusLock: () -> Unit,
+    onDriveLens: (Int) -> Unit,
+    onTogglePeaking: () -> Unit,
+    onCycleZoom: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    val currentSpeed by rememberUpdatedState(uiState.focusWheelSpeed)
+    val currentOnDelta by rememberUpdatedState(onFocusWheelDelta)
+    val currentOnRelease by rememberUpdatedState(onFocusWheelRelease)
+
+    var wheelVisualPx by remember { mutableFloatStateOf(0f) }
+    var remainderPx by remember { mutableFloatStateOf(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    val needleColor by animateColorAsState(
+        targetValue = if (isDragging) ExposureAmber else FocusGreen.copy(alpha = 0.9f),
+        label = "vert_focus_needle",
+    )
+
+    val mfLockLabel = when {
+        uiState.params.isManualFocus -> "MF"
+        uiState.manualFocusLock -> "LCK"
+        else -> "AF0"
+    }
+
+    Surface(
+        modifier = modifier
+            .width(56.dp)
+            .fillMaxHeight()
+            .testTag("vertical_focus_wheel_rail"),
+        shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
+        color = Color(0xD90A0C0F),
+        border = BorderStroke(1.dp, if (isDragging) ExposureAmber else HairlineBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 5.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            // Top close + MF Lock pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onClose)
+                        .testTag("btn_close_mf_rail"),
+                    shape = RoundedCornerShape(6.dp),
+                    color = MatteObsidian,
+                    border = BorderStroke(1.dp, HairlineBorder),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close MF Wheel",
+                            tint = EtchedSilver,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = !uiState.params.isManualFocus) { onToggleManualFocusLock() }
+                        .testTag("btn_mf_lock_toggle"),
+                    shape = RoundedCornerShape(6.dp),
+                    color = ExposureAmber.copy(alpha = 0.2f),
+                    border = BorderStroke(1.dp, ExposureAmber),
+                ) {
+                    Icon(
+                        imageVector = if (uiState.manualFocusLock || uiState.params.isManualFocus) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                        contentDescription = mfLockLabel,
+                        tint = ExposureAmber,
+                        modifier = Modifier
+                            .padding(4.dp)
+                            .size(12.dp),
+                    )
+                }
+            }
+
+            // ∞ FAR micro-nudge button
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        wheelVisualPx -= 10f
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDriveLens(CanonEosConstants.LENS_FAR_1)
+                    }
+                    .testTag("btn_mf_nudge_far"),
+                shape = RoundedCornerShape(6.dp),
+                color = ControlHousing,
+                border = BorderStroke(1.dp, HairlineBorder),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "Focus Far",
+                        tint = if (uiState.isConnected) OpticalWhite else EtchedSilver,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "∞",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        color = if (uiState.isConnected) OpticalWhite else EtchedSilver,
+                    )
+                }
+            }
+
+            // Tall Vertical Knurled Follow-Focus Drum
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .testTag("focus_wheel_drum")
+                    .clip(RoundedCornerShape(9.dp))
+                    .pointerInput(uiState.isConnected) {
+                        detectVerticalDragGestures(
+                            onDragStart = {
+                                isDragging = true
+                                remainderPx = 0f
+                            },
+                            onDragEnd = {
+                                isDragging = false
+                                remainderPx = 0f
+                                currentOnRelease()
+                            },
+                            onDragCancel = {
+                                isDragging = false
+                                remainderPx = 0f
+                                currentOnRelease()
+                            },
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                wheelVisualPx += dragAmount
+                                // Drag UP (negative dragAmount) = focus FAR (positive notches)
+                                remainderPx -= dragAmount
+                                val stepPx = currentSpeed.pxPerNotch.coerceAtLeast(10f)
+                                val notches = (remainderPx / stepPx).toInt()
+                                if (notches != 0) {
+                                    remainderPx -= notches * stepPx
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    currentOnDelta(notches)
+                                }
+                            },
+                        )
+                    },
+                shape = RoundedCornerShape(9.dp),
+                color = Color(0xFF07090C),
+                border = BorderStroke(
+                    width = if (isDragging) 1.5.dp else 1.dp,
+                    color = if (isDragging) ExposureAmber else HairlineBorder.copy(alpha = 0.85f),
+                ),
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val centerY = h / 2f
+                    val tickSpacing = 11.dp.toPx()
+                    val scrollOffset = ((wheelVisualPx % tickSpacing) + tickSpacing) % tickSpacing
+                    val indexShift = kotlin.math.floor(wheelVisualPx / tickSpacing).toInt()
+
+                    var y = scrollOffset - tickSpacing
+                    var slot = 0
+                    while (y <= h + tickSpacing) {
+                        val tickIndex = slot - indexShift
+                        val isMajor = ((tickIndex % 5) + 5) % 5 == 0
+                        val distFromCenter = abs(y - centerY) / (h / 2f)
+                        val edgeFade = (1f - distFromCenter * distFromCenter).coerceIn(0.14f, 1f)
+                        val tickWidth = if (isMajor) w * 0.68f else w * 0.36f
+                        val tickLeft = (w - tickWidth) / 2f
+                        val color = if (isMajor) {
+                            OpticalWhite.copy(alpha = 0.78f * edgeFade)
+                        } else {
+                            EtchedSilver.copy(alpha = 0.44f * edgeFade)
+                        }
+                        drawLine(
+                            color = color,
+                            start = Offset(tickLeft, y),
+                            end = Offset(tickLeft + tickWidth, y),
+                            strokeWidth = if (isMajor) 2.dp.toPx() else 1.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        y += tickSpacing
+                        slot++
+                    }
+
+                    // Top/bottom recessed drum vignette
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = 0.72f),
+                            0.18f to Color.Transparent,
+                            0.82f to Color.Transparent,
+                            1f to Color.Black.copy(alpha = 0.72f),
+                        ),
+                    )
+
+                    // Glowing horizontal center index needle
+                    drawLine(
+                        color = needleColor,
+                        start = Offset(3.dp.toPx(), centerY),
+                        end = Offset(w - 3.dp.toPx(), centerY),
+                        strokeWidth = 2.5.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                }
+            }
+
+            // NEAR micro-nudge button
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        wheelVisualPx += 10f
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDriveLens(CanonEosConstants.LENS_NEAR_1)
+                    }
+                    .testTag("btn_mf_nudge_near"),
+                shape = RoundedCornerShape(6.dp),
+                color = ControlHousing,
+                border = BorderStroke(1.dp, HairlineBorder),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Focus Near",
+                        tint = if (uiState.isConnected) OpticalWhite else EtchedSilver,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "N",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        color = if (uiState.isConnected) OpticalWhite else EtchedSilver,
+                    )
+                }
+            }
+
+            // Bottom quick pills: Speed cycle, Peaking, Zoom
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        val next = FocusWheelSpeed.entries[(uiState.focusWheelSpeed.ordinal + 1) % FocusWheelSpeed.entries.size]
+                        onSetFocusWheelSpeed(next)
+                    }
+                    .testTag("btn_focus_speed_cycle"),
+                shape = RoundedCornerShape(6.dp),
+                color = OpticalWhite.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, ExposureAmber),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = uiState.focusWheelSpeed.label,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        color = ExposureAmber,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onTogglePeaking)
+                        .testTag("btn_mf_wheel_peak"),
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (focusPeakingActive) FocusGreen.copy(alpha = 0.22f) else MatteObsidian,
+                    border = BorderStroke(1.dp, if (focusPeakingActive) FocusGreen else HairlineBorder),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "PK",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp,
+                            color = if (focusPeakingActive) FocusGreen else EtchedSilver,
+                        )
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onCycleZoom)
+                        .testTag("btn_mf_wheel_zoom"),
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (uiState.liveViewZoom > 1) ExposureAmber.copy(alpha = 0.22f) else MatteObsidian,
+                    border = BorderStroke(1.dp, if (uiState.liveViewZoom > 1) ExposureAmber else HairlineBorder),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "${uiState.liveViewZoom}x",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp,
+                            color = if (uiState.liveViewZoom > 1) ExposureAmber else EtchedSilver,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Legacy horizontal FocusWheelDeck kept available for compact wide layouts if needed.
  */
 @Composable
 fun FocusWheelDeck(
     uiState: CameraUiState,
     focusPeakingActive: Boolean,
     onFocusWheelDelta: (Int) -> Unit,
+    onFocusWheelRelease: () -> Unit = {},
     onSetFocusWheelSpeed: (FocusWheelSpeed) -> Unit,
     onToggleManualFocusLock: () -> Unit,
     onDriveLens: (Int) -> Unit,
@@ -81,104 +431,23 @@ fun FocusWheelDeck(
     val haptics = LocalHapticFeedback.current
     val currentSpeed by rememberUpdatedState(uiState.focusWheelSpeed)
     val currentOnDelta by rememberUpdatedState(onFocusWheelDelta)
+    val currentOnRelease by rememberUpdatedState(onFocusWheelRelease)
 
     var wheelVisualPx by remember { mutableFloatStateOf(0f) }
     var remainderPx by remember { mutableFloatStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
 
-    val needleColor by animateColorAsState(
-        targetValue = if (isDragging) ExposureAmber else FocusGreen.copy(alpha = 0.9f),
-        label = "focus_needle",
-    )
-
-    val afOffLabel = when {
-        uiState.params.isManualFocus -> "BODY MF"
-        uiState.manualFocusLock -> "MF LOCK"
-        else -> "AF OFF"
-    }
-
     Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Header: MF status pill + Speed selector
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "MF WHEEL",
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = OpticalWhite,
-            )
-
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(enabled = !uiState.params.isManualFocus) { onToggleManualFocusLock() }
-                    .testTag("btn_mf_lock_toggle"),
-                shape = RoundedCornerShape(6.dp),
-                color = if (uiState.isAfDisabled) ExposureAmber.copy(alpha = 0.18f) else ControlHousing,
-                border = BorderStroke(1.dp, if (uiState.isAfDisabled) ExposureAmber else HairlineBorder),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Icon(
-                        imageVector = if (uiState.isAfDisabled) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                        contentDescription = afOffLabel,
-                        tint = ExposureAmber,
-                        modifier = Modifier.size(11.dp),
-                    )
-                    Text(
-                        text = afOffLabel,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 9.sp,
-                        color = ExposureAmber,
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.weight(1f))
-
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                FocusWheelSpeed.entries.forEach { speed ->
-                    val selected = uiState.focusWheelSpeed == speed
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { onSetFocusWheelSpeed(speed) }
-                            .testTag("btn_focus_speed_${speed.name.lowercase()}"),
-                        shape = RoundedCornerShape(6.dp),
-                        color = if (selected) OpticalWhite.copy(alpha = 0.16f) else MatteObsidian,
-                        border = BorderStroke(1.dp, if (selected) ExposureAmber else HairlineBorder),
-                    ) {
-                        Text(
-                            text = speed.label,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            fontSize = 9.sp,
-                            color = if (selected) ExposureAmber else EtchedSilver,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            }
-        }
-
-        // Knurled Follow-Focus Drag Drum
+        Text("MF WHEEL", style = MaterialTheme.typography.labelSmall, color = OpticalWhite)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
-                .testTag("focus_wheel_drum")
+                .height(48.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .pointerInput(uiState.isConnected) {
                     detectHorizontalDragGestures(
@@ -189,16 +458,18 @@ fun FocusWheelDeck(
                         onDragEnd = {
                             isDragging = false
                             remainderPx = 0f
+                            currentOnRelease()
                         },
                         onDragCancel = {
                             isDragging = false
                             remainderPx = 0f
+                            currentOnRelease()
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
                             wheelVisualPx += dragAmount
                             remainderPx += dragAmount
-                            val stepPx = currentSpeed.pxPerNotch.coerceAtLeast(8f)
+                            val stepPx = currentSpeed.pxPerNotch.coerceAtLeast(10f)
                             val notches = (remainderPx / stepPx).toInt()
                             if (notches != 0) {
                                 remainderPx -= notches * stepPx
@@ -210,224 +481,16 @@ fun FocusWheelDeck(
                 },
             shape = RoundedCornerShape(10.dp),
             color = Color(0xFF0A0C0F),
-            border = BorderStroke(
-                width = if (isDragging) 1.5.dp else 1.dp,
-                color = if (isDragging) ExposureAmber else HairlineBorder,
-            ),
+            border = BorderStroke(1.dp, if (isDragging) ExposureAmber else HairlineBorder),
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val w = size.width
-                    val h = size.height
-                    val centerX = w / 2f
-                    val tickSpacing = 12.dp.toPx()
-                    val scrollOffset = ((wheelVisualPx % tickSpacing) + tickSpacing) % tickSpacing
-                    val indexShift = kotlin.math.floor(wheelVisualPx / tickSpacing).toInt()
-
-                    var x = scrollOffset - tickSpacing
-                    var slot = 0
-                    while (x <= w + tickSpacing) {
-                        val tickIndex = slot - indexShift
-                        val isMajor = ((tickIndex % 5) + 5) % 5 == 0
-                        val distFromCenter = abs(x - centerX) / (w / 2f)
-                        val edgeFade = (1f - distFromCenter * distFromCenter).coerceIn(0.12f, 1f)
-                        val tickHeight = if (isMajor) h * 0.56f else h * 0.28f
-                        val tickTop = (h - tickHeight) / 2f
-                        val color = if (isMajor) {
-                            OpticalWhite.copy(alpha = 0.72f * edgeFade)
-                        } else {
-                            EtchedSilver.copy(alpha = 0.42f * edgeFade)
-                        }
-                        drawLine(
-                            color = color,
-                            start = Offset(x, tickTop),
-                            end = Offset(x, tickTop + tickHeight),
-                            strokeWidth = if (isMajor) 2.dp.toPx() else 1.dp.toPx(),
-                            cap = StrokeCap.Round,
-                        )
-                        x += tickSpacing
-                        slot++
-                    }
-
-                    // Subtle recessed edge vignette for drum depth illusion
-                    drawRect(
-                        brush = Brush.horizontalGradient(
-                            0f to Color.Black.copy(alpha = 0.65f),
-                            0.18f to Color.Transparent,
-                            0.82f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.65f),
-                        ),
-                    )
-
-                    // Center index needle
-                    drawLine(
-                        color = needleColor,
-                        start = Offset(centerX, 3.dp.toPx()),
-                        end = Offset(centerX, h - 3.dp.toPx()),
-                        strokeWidth = 2.5.dp.toPx(),
-                        cap = StrokeCap.Round,
-                    )
-                }
-
-                // NEAR & Infinity labels
+            Box(contentAlignment = Alignment.Center) {
                 Text(
-                    text = "NEAR",
+                    text = if (isDragging) "PULLING FOCUS" else "DRAG TO FOCUS",
                     fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
-                    color = EtchedSilver.copy(alpha = 0.85f),
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = 10.dp),
-                )
-                Text(
-                    text = "∞ FAR",
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
-                    color = EtchedSilver.copy(alpha = 0.85f),
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 10.dp),
-                )
-                if (!isDragging) {
-                    Text(
-                        text = if (uiState.isConnected) "DRAG TO FOCUS" else "CONNECT CAMERA",
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontSize = 9.sp,
-                        color = OpticalWhite.copy(alpha = 0.45f),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 3.dp),
-                    )
-                }
-            }
-        }
-
-        // Bottom row: precision single-step buttons + PEAK / MAG quick helpers
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            listOf(
-                "<<<" to CanonEosConstants.LENS_NEAR_3,
-                "<<" to CanonEosConstants.LENS_NEAR_2,
-                "<" to CanonEosConstants.LENS_NEAR_1,
-            ).forEach { (label, code) ->
-                FocusStepButton(
-                    label = label,
-                    enabled = uiState.isConnected,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        wheelVisualPx -= when (code) {
-                            CanonEosConstants.LENS_NEAR_3 -> 36f
-                            CanonEosConstants.LENS_NEAR_2 -> 20f
-                            else -> 10f
-                        }
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onDriveLens(code)
-                    },
+                    fontSize = 10.sp,
+                    color = EtchedSilver,
                 )
             }
-
-            // Quick Focus Assist pills (PEAK & MAG) right in the center
-            Surface(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .clickable(onClick = onTogglePeaking)
-                    .testTag("btn_mf_wheel_peak"),
-                shape = RoundedCornerShape(7.dp),
-                color = if (focusPeakingActive) FocusGreen.copy(alpha = 0.2f) else MatteObsidian,
-                border = BorderStroke(1.dp, if (focusPeakingActive) FocusGreen else HairlineBorder),
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "PK",
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
-                        color = if (focusPeakingActive) FocusGreen else EtchedSilver,
-                    )
-                }
-            }
-
-            Surface(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .clickable(onClick = onCycleZoom)
-                    .testTag("btn_mf_wheel_zoom"),
-                shape = RoundedCornerShape(7.dp),
-                color = if (uiState.liveViewZoom > 1) ExposureAmber.copy(alpha = 0.2f) else MatteObsidian,
-                border = BorderStroke(1.dp, if (uiState.liveViewZoom > 1) ExposureAmber else HairlineBorder),
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "${uiState.liveViewZoom}x",
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
-                        color = if (uiState.liveViewZoom > 1) ExposureAmber else EtchedSilver,
-                    )
-                }
-            }
-
-            listOf(
-                ">" to CanonEosConstants.LENS_FAR_1,
-                ">>" to CanonEosConstants.LENS_FAR_2,
-                ">>>" to CanonEosConstants.LENS_FAR_3,
-            ).forEach { (label, code) ->
-                FocusStepButton(
-                    label = label,
-                    enabled = uiState.isConnected,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        wheelVisualPx += when (code) {
-                            CanonEosConstants.LENS_FAR_3 -> 36f
-                            CanonEosConstants.LENS_FAR_2 -> 20f
-                            else -> 10f
-                        }
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onDriveLens(code)
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FocusStepButton(
-    label: String,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = modifier
-            .height(36.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(7.dp),
-        color = ControlHousing,
-        border = BorderStroke(1.dp, HairlineBorder),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                fontFamily = JetBrainsMonoFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.sp,
-                color = if (enabled) OpticalWhite else EtchedSilver,
-            )
         }
     }
 }

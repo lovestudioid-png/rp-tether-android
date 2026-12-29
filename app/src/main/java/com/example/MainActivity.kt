@@ -297,6 +297,7 @@ private fun RpTetherAppShell(
                     onSetEvfAfMode = viewModel::setEvfAfMode,
                     onDriveLens = viewModel::driveLens,
                     onFocusWheelDelta = viewModel::onFocusWheelDelta,
+                    onFocusWheelRelease = viewModel::onFocusWheelRelease,
                     onSetFocusWheelSpeed = viewModel::setFocusWheelSpeed,
                     onToggleManualFocusLock = viewModel::toggleManualFocusLock,
                     onResyncSettings = viewModel::resyncAllSettings,
