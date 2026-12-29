@@ -304,6 +304,9 @@ internal fun VerticalMonitorLayout(
     onSetAfMode: (Int) -> Unit,
     onSetEvfAfMode: (Int) -> Unit,
     onDriveLens: (Int) -> Unit,
+    onFocusWheelDelta: (Int) -> Unit = {},
+    onSetFocusWheelSpeed: (com.example.usb.FocusWheelSpeed) -> Unit = {},
+    onToggleManualFocusLock: () -> Unit = {},
     onResyncSettings: () -> Unit,
     onUnlockCameraControls: () -> Unit,
     onOpenRecordedClips: () -> Unit,
@@ -636,6 +639,7 @@ internal fun VerticalMonitorLayout(
                                     afY = mappedAfY,
                                     afConfirmed = uiState.afConfirmed,
                                     horizonState = horizonState,
+                                    showAfReticle = !uiState.isAfDisabled,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
@@ -814,6 +818,12 @@ internal fun VerticalMonitorLayout(
                                         onSetAfMode = onSetAfMode,
                                         onSetEvfAfMode = onSetEvfAfMode,
                                         onDriveLens = onDriveLens,
+                                        onFocusWheelDelta = onFocusWheelDelta,
+                                        onSetFocusWheelSpeed = onSetFocusWheelSpeed,
+                                        onToggleManualFocusLock = onToggleManualFocusLock,
+                                        focusPeakingActive = preferences.showFocusPeaking,
+                                        onTogglePeaking = onTogglePeaking,
+                                        onCycleZoom = onCycleZoom,
                                         onResyncSettings = onResyncSettings,
                                         onUnlockCameraControls = onUnlockCameraControls,
                                     )
@@ -964,10 +974,10 @@ internal fun VerticalMonitorLayout(
                     )
                     MonitorBarToolPill(
                         label = "MF",
-                        active = uiState.activeDial == ActiveDial.FOCUS,
+                        active = uiState.activeDial == ActiveDial.FOCUS || uiState.isAfDisabled,
                         activeColor = ExposureAmber,
                         testTag = "btn_focus_drive",
-                        icon = if (uiState.settingsLocked) Icons.Rounded.Lock else Icons.Rounded.CenterFocusStrong,
+                        icon = if (uiState.settingsLocked || uiState.manualFocusLock) Icons.Rounded.Lock else Icons.Rounded.CenterFocusStrong,
                         onClick = { onSelectDial(ActiveDial.FOCUS) },
                     )
                     MonitorBarToolPill(
@@ -997,20 +1007,31 @@ internal fun VerticalMonitorLayout(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    RightRailActionButton(
-                        label = if (uiState.isHalfPressed) "LOCK" else "AF",
-                        active = uiState.isHalfPressed,
-                        activeColor = FocusGreen,
-                        testTag = "btn_half_press_af",
-                        onClick = onToggleHalfPress,
-                    ) {
-                        Text(
-                            text = "AF",
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            color = if (uiState.isHalfPressed) FocusGreen else OpticalWhite,
-                        )
+                    val afOff = uiState.isAfDisabled
+                    Box(modifier = Modifier.alpha(if (afOff) 0.45f else 1f)) {
+                        RightRailActionButton(
+                            label = when {
+                                afOff -> "OFF"
+                                uiState.isHalfPressed -> "LOCK"
+                                else -> "AF"
+                            },
+                            active = afOff || uiState.isHalfPressed,
+                            activeColor = if (afOff) ExposureAmber else FocusGreen,
+                            testTag = "btn_half_press_af",
+                            onClick = onToggleHalfPress,
+                        ) {
+                            Text(
+                                text = if (afOff) "MF" else "AF",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = when {
+                                    afOff -> ExposureAmber
+                                    uiState.isHalfPressed -> FocusGreen
+                                    else -> OpticalWhite
+                                },
+                            )
+                        }
                     }
 
                     // Primary tactile Shutter button

@@ -325,6 +325,7 @@ fun ViewfinderGuidesOverlay(
     afConfirmed: Boolean?,
     modifier: Modifier = Modifier,
     horizonState: HorizonLevelState? = null,
+    showAfReticle: Boolean = true,
 ) {
     Canvas(modifier = modifier) {
         val w = size.width
@@ -433,33 +434,35 @@ fun ViewfinderGuidesOverlay(
             }
         }
 
-        // Corner-bracket AF reticle
-        val rx = afX * w
-        val ry = afY * h
-        val boxHalf = 28.dp.toPx() * 0.65f
-        val arm = 8.dp.toPx()
-        val afColor = when (afConfirmed) {
-            true -> FocusGreen
-            false -> TallyCrimson
-            null -> OpticalWhite.copy(alpha = 0.85f)
+        // Corner-bracket AF reticle (hidden in Manual Focus / AF OFF mode)
+        if (showAfReticle) {
+            val rx = afX * w
+            val ry = afY * h
+            val boxHalf = 28.dp.toPx() * 0.65f
+            val arm = 8.dp.toPx()
+            val afColor = when (afConfirmed) {
+                true -> FocusGreen
+                false -> TallyCrimson
+                null -> OpticalWhite.copy(alpha = 0.85f)
+            }
+            val strokeW = 2.dp.toPx()
+            val left = rx - boxHalf
+            val right = rx + boxHalf
+            val top = ry - boxHalf
+            val bottom = ry + boxHalf
+
+            drawLine(afColor, Offset(left, top), Offset(left + arm, top), strokeW, StrokeCap.Square)
+            drawLine(afColor, Offset(left, top), Offset(left, top + arm), strokeW, StrokeCap.Square)
+
+            drawLine(afColor, Offset(right, top), Offset(right - arm, top), strokeW, StrokeCap.Square)
+            drawLine(afColor, Offset(right, top), Offset(right, top + arm), strokeW, StrokeCap.Square)
+
+            drawLine(afColor, Offset(left, bottom), Offset(left + arm, bottom), strokeW, StrokeCap.Square)
+            drawLine(afColor, Offset(left, bottom), Offset(left, bottom - arm), strokeW, StrokeCap.Square)
+
+            drawLine(afColor, Offset(right, bottom), Offset(right - arm, bottom), strokeW, StrokeCap.Square)
+            drawLine(afColor, Offset(right, bottom), Offset(right, bottom - arm), strokeW, StrokeCap.Square)
         }
-        val strokeW = 2.dp.toPx()
-        val left = rx - boxHalf
-        val right = rx + boxHalf
-        val top = ry - boxHalf
-        val bottom = ry + boxHalf
-
-        drawLine(afColor, Offset(left, top), Offset(left + arm, top), strokeW, StrokeCap.Square)
-        drawLine(afColor, Offset(left, top), Offset(left, top + arm), strokeW, StrokeCap.Square)
-
-        drawLine(afColor, Offset(right, top), Offset(right - arm, top), strokeW, StrokeCap.Square)
-        drawLine(afColor, Offset(right, top), Offset(right, top + arm), strokeW, StrokeCap.Square)
-
-        drawLine(afColor, Offset(left, bottom), Offset(left + arm, bottom), strokeW, StrokeCap.Square)
-        drawLine(afColor, Offset(left, bottom), Offset(left, bottom - arm), strokeW, StrokeCap.Square)
-
-        drawLine(afColor, Offset(right, bottom), Offset(right - arm, bottom), strokeW, StrokeCap.Square)
-        drawLine(afColor, Offset(right, bottom), Offset(right, bottom - arm), strokeW, StrokeCap.Square)
     }
 }
 

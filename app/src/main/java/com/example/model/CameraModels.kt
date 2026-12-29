@@ -200,6 +200,7 @@ data class CameraParameters(
     val evfAfLabel: String get() = CanonEosConstants.formatEvfAfMode(evfAfModeCode)
     val shootingModeLabel: String get() = dialMode.shortLabel
     val isVideoMode: Boolean get() = dialMode.isVideo || isMovieStandby
+    val isManualFocus: Boolean get() = afModeCode == 0x03
 }
 
 data class IntervalometerState(
@@ -278,6 +279,8 @@ data class CameraUiState(
     val isCapturing: Boolean = false,
     val shutterFlashTick: Int = 0,
     val activeDial: ActiveDial = ActiveDial.NONE,
+    val manualFocusLock: Boolean = false,
+    val focusWheelSpeed: com.example.usb.FocusWheelSpeed = com.example.usb.FocusWheelSpeed.NORMAL,
     val quickSettingsTab: QuickSettingsTab = QuickSettingsTab.PHOTO,
     val gallerySource: GallerySource = GallerySource.SD_CARD,
     val galleryItems: List<CameraGalleryItem> = emptyList(),
@@ -295,6 +298,10 @@ data class CameraUiState(
 ) {
     val isConnected: Boolean
         get() = connectionStatus is ConnectionStatus.Connected
+
+    /** True whenever all autofocus triggers (Touch AF, half-press AF, AF reticle) must be disabled. */
+    val isAfDisabled: Boolean
+        get() = params.isManualFocus || manualFocusLock || activeDial == ActiveDial.FOCUS
 
     val displayCameraName: String
         get() = when (val s = connectionStatus) {

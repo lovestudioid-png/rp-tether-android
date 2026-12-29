@@ -569,11 +569,18 @@ class CanonCameraController(
         return false
     }
 
-    suspend fun driveLens(stepCode: Int): Boolean {
+    suspend fun driveLensDetailed(stepCode: Int, quiet: Boolean = false): Int {
         val res = transport.transact(CanonEosConstants.OC_EOS_DRIVE_LENS, intArrayOf(stepCode), timeoutMs = 2000)
-        if (res.isOk) onLog("DriveLens 0x${stepCode.toString(16)}")
-        return res.isOk
+        if (!res.isOk) {
+            onLog("DriveLens 0x${stepCode.toString(16)} -> ${CanonEosConstants.responseCodeLabel(res.responseCode)}")
+        } else if (!quiet) {
+            onLog("DriveLens 0x${stepCode.toString(16)}")
+        }
+        return res.responseCode
     }
+
+    suspend fun driveLens(stepCode: Int): Boolean =
+        driveLensDetailed(stepCode, quiet = false) == CanonEosConstants.RC_OK
 
     suspend fun setLiveViewZoom(
         zoomFactor: Int,

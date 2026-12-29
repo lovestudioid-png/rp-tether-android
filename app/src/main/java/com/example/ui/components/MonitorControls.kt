@@ -264,6 +264,12 @@ fun FloatingParameterDialTray(
     onSetAfMode: (Int) -> Unit,
     onSetEvfAfMode: (Int) -> Unit,
     onDriveLens: (Int) -> Unit,
+    onFocusWheelDelta: (Int) -> Unit = {},
+    onSetFocusWheelSpeed: (com.example.usb.FocusWheelSpeed) -> Unit = {},
+    onToggleManualFocusLock: () -> Unit = {},
+    focusPeakingActive: Boolean = false,
+    onTogglePeaking: () -> Unit = {},
+    onCycleZoom: () -> Unit = {},
     onResyncSettings: () -> Unit,
     onUnlockCameraControls: () -> Unit,
 ) {
@@ -336,44 +342,16 @@ fun FloatingParameterDialTray(
             }
         }
         ActiveDial.FOCUS -> {
-            Column(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("MANUAL FOCUS DRIVE", style = MaterialTheme.typography.labelSmall, color = EtchedSilver)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val steps = listOf(
-                        "<<<" to CanonEosConstants.LENS_NEAR_3,
-                        "<<" to CanonEosConstants.LENS_NEAR_2,
-                        "<" to CanonEosConstants.LENS_NEAR_1,
-                        ">" to CanonEosConstants.LENS_FAR_1,
-                        ">>" to CanonEosConstants.LENS_FAR_2,
-                        ">>>" to CanonEosConstants.LENS_FAR_3,
-                    )
-                    steps.forEach { (label, code) ->
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onDriveLens(code) },
-                            shape = RoundedCornerShape(8.dp),
-                            color = ControlHousing,
-                            border = BorderStroke(1.dp, HairlineBorder),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = label,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp,
-                                    color = if (uiState.isConnected) OpticalWhite else EtchedSilver,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            FocusWheelDeck(
+                uiState = uiState,
+                focusPeakingActive = focusPeakingActive,
+                onFocusWheelDelta = onFocusWheelDelta,
+                onSetFocusWheelSpeed = onSetFocusWheelSpeed,
+                onToggleManualFocusLock = onToggleManualFocusLock,
+                onDriveLens = onDriveLens,
+                onTogglePeaking = onTogglePeaking,
+                onCycleZoom = onCycleZoom,
+            )
         }
         ActiveDial.QUICK -> {
             val isVideo = uiState.params.isVideoMode

@@ -46,6 +46,8 @@ import com.example.usb.DetectedUsbDevice
 import com.example.usb.EosRpCapabilities
 import com.example.usb.EosRpDialMode
 import com.example.usb.EosRpDialTracker
+import com.example.usb.FocusWheelMath
+import com.example.usb.FocusWheelSpeed
 import com.example.usb.FrameAnalyzer
 import com.example.usb.MediaStoreSaver
 import com.example.usb.PtpProtocol
@@ -108,6 +110,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val isGalleryBusy = AtomicBoolean(false)
     private val isPropertyBusy = AtomicBoolean(false)
     private val propertyWriteMutex = Mutex()
+    private val pendingFocusNotches = java.util.concurrent.atomic.AtomicInteger(0)
+    private var focusDriveJob: Job? = null
+    @Volatile
+    private var lastAfDisabledBannerMs: Long = 0L
     @Volatile
     private var activeDestination: AppDestination = AppDestination.MONITOR
     @Volatile
@@ -1493,7 +1499,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setDofPreview(enabled: Boolean) = writeProperty(CanonEosConstants.DPC_EOS_EVF_DOF_PREVIEW, if (enabled) 1 else 0) { it.copy(dofPreviewOn = enabled) }
     fun setDriveMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_DRIVE_MODE, code) { it.copy(driveModeCode = code) }
     fun setMeteringMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_METERING_MODE, code) { it.copy(meteringModeCode = code) }
-    fun setAfMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_AF_MODE, code) { it.copy(afModeCode = code) }
+    fun setAfMode(code: Int) {
+        if (code == 0x03) {
+            afJob?.cancel()
+            _uiState.update { it.copy(isHalfPressed = false, afConfirmed = null) }
+        }
+        writeProperty(CanonEosConstants.DPC_EOS_AF_MODE, code) { it.copy(afModeCode = code) }
+    }
     fun setEvfAfMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_EVF_AF_MODE, code) { it.copy(evfAfModeCode = code) }
 
     fun resyncAllSettings() {
@@ -1596,6 +1608,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onLiveViewTap(normalizedX: Float, normalizedY: Float) {
+        val state = _uiState.value
+        if (state.isAfDisabled) {
+            val now = System.currentTimeMillis()
+            if (now - lastAfDisabledBannerMs > 2500L) {
+                lastAfDisabledBannerMs = now
+                showBanner("Manual Focus active — Touch AF disabled")
+            }
+            return
+        }
         val nx = normalizedX.coerceIn(0.05f, 0.95f)
         val ny = normalizedY.coerceIn(0.05f, 0.95f)
         _uiState.update {
@@ -1605,7 +1626,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 afConfirmed = null,
             )
         }
-        if (!_uiState.value.isConnected) return
+        if (!state.isConnected) return
         afJob?.cancel()
         afJob = viewModelScope.launch {
             propertyWriteMutex.withLock {
@@ -1745,18 +1766,97 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun setFocusWheelSpeed(speed: FocusWheelSpeed) {
+        _uiState.update { it.copy(focusWheelSpeed = speed) }
+    }
+
+    fun toggleManualFocusLock() {
+        val next = !_uiState.value.manualFocusLock
+        if (next) {
+            afJob?.cancel()
+            _uiState.update { it.copy(manualFocusLock = true, isHalfPressed = false, afConfirmed = null) }
+            showBanner("MF Lock ON — all AF disabled")
+        } else {
+            _uiState.update { it.copy(manualFocusLock = false) }
+            showBanner(if (_uiState.value.params.isManualFocus) "Body is in MF — switch lens/menu to AF" else "MF Lock OFF — AF re-enabled")
+        }
+    }
+
+    /**
+     * Accumulates horizontal drag notches from FocusWheelDeck and drives the lens
+     * sequentially via OC_EOS_DRIVE_LENS with small inter-step yields so Live View
+     * streams smoothly and the EOS RP never floods on BUSY.
+     */
+    fun onFocusWheelDelta(notches: Int) {
+        if (notches == 0) return
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        if (!_uiState.value.isConnected) return
+        pendingFocusNotches.updateAndGet { current ->
+            FocusWheelMath.clampPending(current + notches)
+        }
+        startFocusDriveWorker()
+    }
+
+    private fun startFocusDriveWorker() {
+        if (focusDriveJob?.isActive == true) return
+        focusDriveJob = viewModelScope.launch {
+            while (isActive && _uiState.value.isConnected) {
+                val pending = pendingFocusNotches.get()
+                if (pending == 0) break
+                val speed = _uiState.value.focusWheelSpeed
+                val decision = FocusWheelMath.nextDriveStep(pending, speed) ?: break
+                val rc = controller.driveLensDetailed(decision.stepCode, quiet = true)
+                when (rc) {
+                    CanonEosConstants.RC_OK -> {
+                        pendingFocusNotches.addAndGet(-decision.consumedNotches)
+                        delay(18L)
+                    }
+                    CanonEosConstants.RC_DEVICE_BUSY -> {
+                        delay(60L)
+                        val retryRc = controller.driveLensDetailed(decision.stepCode, quiet = true)
+                        if (retryRc == CanonEosConstants.RC_OK) {
+                            pendingFocusNotches.addAndGet(-decision.consumedNotches)
+                            delay(24L)
+                        } else {
+                            pendingFocusNotches.set(0)
+                            break
+                        }
+                    }
+                    else -> {
+                        pendingFocusNotches.set(0)
+                        showBanner("Lens did not accept MF drive (${CanonEosConstants.responseCodeLabel(rc)})")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
     fun driveLens(stepCode: Int) {
         if (_uiState.value.settingsLocked) {
             showBanner("Settings locked — tap Lock icon to unlock")
             return
         }
         if (!_uiState.value.isConnected) return
-        viewModelScope.launch { controller.driveLens(stepCode) }
+        // Single-tap nudges take precedence over any queued wheel drag so direction is crisp.
+        pendingFocusNotches.set(0)
+        viewModelScope.launch {
+            focusDriveJob?.join()
+            controller.driveLensDetailed(stepCode, quiet = false)
+        }
     }
 
     fun toggleHalfPress() {
-        if (!_uiState.value.isConnected) return
-        val next = !_uiState.value.isHalfPressed
+        val state = _uiState.value
+        if (state.isAfDisabled) {
+            showBanner("AF disabled in Manual Focus")
+            return
+        }
+        if (!state.isConnected) return
+        val next = !state.isHalfPressed
         _uiState.update { it.copy(isHalfPressed = next, afConfirmed = if (next) null else it.afConfirmed) }
         viewModelScope.launch {
             propertyWriteMutex.withLock {
