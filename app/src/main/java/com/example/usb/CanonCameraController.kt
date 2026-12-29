@@ -128,6 +128,23 @@ class CanonCameraController(
         }
     }
 
+    /**
+     * Lightweight non-cancellable unlock safe during active movie recording:
+     * releases UI_LOCK without sending AF_CANCEL or RELEASE_HALF_PRESS_OFF,
+     * which disrupt EOS RP Movie Servo AF and lock controls as BUSY.
+     */
+    suspend fun unlockOnly() = withContext(NonCancellable) {
+        if (!transport.isOpen) return@withContext
+        try {
+            if (runtimeCaps.supportsUiLock) {
+                transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
+            }
+            drainEventQueue(maxPages = 1)
+            consecutiveBusyCount = 0
+        } catch (_: Exception) {
+        }
+    }
+
     suspend fun openEosSession(): Result<PtpProtocol.DeviceInfoSummary?> {
         // 1. Open PTP Session (sessionId = 1)
         val openRes = transport.transact(CanonEosConstants.OC_OPEN_SESSION, intArrayOf(1))
@@ -457,9 +474,16 @@ class CanonCameraController(
         return false
     }
 
-    suspend fun setLiveViewAfPosition(normalizedX: Float, normalizedY: Float): Boolean {
-        // Cancel any previous running AF before repositioning
-        transport.transact(CanonEosConstants.OC_EOS_AF_CANCEL, timeoutMs = 1200)
+    suspend fun setLiveViewAfPosition(
+        normalizedX: Float,
+        normalizedY: Float,
+        isRecording: Boolean = false,
+    ): Boolean {
+        // Cancel any previous running AF before repositioning.
+        // Skip while recording movie: OC_EOS_AF_CANCEL disrupts EOS RP Movie Servo AF and locks controls as BUSY.
+        if (!isRecording) {
+            transport.transact(CanonEosConstants.OC_EOS_AF_CANCEL, timeoutMs = 1200)
+        }
 
         // Scale to detected camera model's Live View sensor coordinate space (e.g. 6000x4000, 8192x5464, 5472x3648)
         val sensorW = runtimeCaps.sensorWidthUnits.coerceAtLeast(1000).toFloat()
@@ -475,7 +499,7 @@ class CanonCameraController(
                 timeoutMs = 2200,
             )
             if (res.isOk) {
-                onLog("TouchAF(3) set ($camX, $camY)")
+                onLog("TouchAF(3) set ($camX, $camY)${if (isRecording) " [REC]" else ""}")
                 return true
             }
             onLog("TouchAF(3) -> ${CanonEosConstants.responseCodeLabel(res.responseCode)}")
@@ -486,9 +510,10 @@ class CanonCameraController(
                 timeoutMs = 2200,
             )
             if (res.isOk) {
-                onLog("TouchAF(1) set ($camX, $camY)")
+                onLog("TouchAF(1) set ($camX, $camY)${if (isRecording) " [REC]" else ""}")
                 return true
             }
+            onLog("TouchAF(1) -> ${CanonEosConstants.responseCodeLabel(res.responseCode)}")
         }
 
         // Secondary / older-DSLR path: SetLiveAfFrame (0x915A) with 28-byte sensor frame payload
@@ -569,11 +594,25 @@ class CanonCameraController(
     }
 
     suspend fun setMovieRecording(recording: Boolean): Boolean {
-        val op = if (recording) CanonEosConstants.OC_EOS_MOVIE_SELECT_SW_ON else CanonEosConstants.OC_EOS_MOVIE_SELECT_SW_OFF
-        val sw = transport.transact(op, timeoutMs = 2500)
-        val rec = setProperty(CanonEosConstants.DPC_EOS_RECORD_STATE, if (recording) 4 else 0)
-        onLog("Movie record ${if (recording) "START" else "STOP"} (sw=${sw.isOk}, state=$rec)")
-        return sw.isOk || rec
+        // On EOS RP in Movie mode, DPC_EOS_RECORD_STATE (0xD1B8) starts/stops recording cleanly,
+        // while OC_EOS_MOVIE_SELECT_SW_ON/OFF fails (sw=false) because the body is already in Movie mode.
+        val rec = setProperty(
+            CanonEosConstants.DPC_EOS_RECORD_STATE,
+            if (recording) 4 else 0,
+            allowBusyRecovery = false,
+        )
+        var swOk = false
+        if (!rec) {
+            val op = if (recording) CanonEosConstants.OC_EOS_MOVIE_SELECT_SW_ON else CanonEosConstants.OC_EOS_MOVIE_SELECT_SW_OFF
+            swOk = transport.transact(op, timeoutMs = 2500).isOk
+        }
+        if (runtimeCaps.supportsUiLock) {
+            withContext(NonCancellable) {
+                transport.transact(CanonEosConstants.OC_EOS_UI_UNLOCK, timeoutMs = 1200)
+            }
+        }
+        onLog("Movie record ${if (recording) "START" else "STOP"} (state=$rec, sw=$swOk)")
+        return rec || swOk
     }
 
     suspend fun keepAlive() {

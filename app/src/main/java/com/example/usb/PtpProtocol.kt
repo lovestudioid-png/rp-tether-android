@@ -57,6 +57,7 @@ object PtpProtocol {
         val addedObjects: List<AddedObjectEvent>,
         val afSuccess: Boolean?,
         val rawPropDumps: Map<Int, String> = emptyMap(),
+        val rawAvailDumps: Map<Int, String> = emptyMap(),
     )
 
     data class AddedObjectEvent(
@@ -272,7 +273,17 @@ object PtpProtocol {
         val availMap = mutableMapOf<Int, List<Int>>()
         val added = mutableListOf<AddedObjectEvent>()
         val rawDumps = mutableMapOf<Int, String>()
+        val rawAvailDumps = mutableMapOf<Int, String>()
         var afResult: Boolean? = null
+
+        val debugProps = setOf(
+            CanonEosConstants.DPC_EOS_IMAGE_FORMAT,
+            CanonEosConstants.DPC_EOS_MOV_SIZE,
+            CanonEosConstants.DPC_EOS_MOVIE_PARAM,
+            CanonEosConstants.DPC_EOS_MOVIE_PARAM2,
+            CanonEosConstants.DPC_EOS_MOVIE_PARAM3,
+            CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
+        )
 
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         while (buf.remaining() >= 8) {
@@ -290,33 +301,41 @@ object PtpProtocol {
                         val value = buf.int
                         props.add(EosPropertyUpdate(propCode, value))
                         val valueLen = recordEnd - valueStart
-                        if (valueLen >= 4 && propCode in setOf(
-                                CanonEosConstants.DPC_EOS_IMAGE_FORMAT,
-                                CanonEosConstants.DPC_EOS_MOV_SIZE,
-                                CanonEosConstants.DPC_EOS_MOVIE_PARAM,
-                                CanonEosConstants.DPC_EOS_MOVIE_PARAM2,
-                                CanonEosConstants.DPC_EOS_MOVIE_PARAM3,
-                                CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
-                            )
-                        ) {
-                            val dumpLen = minOf(valueLen, 48)
+                        if (valueLen >= 4 && propCode in debugProps) {
+                            val dumpLen = minOf(valueLen, 64)
                             val bytes = ByteArray(dumpLen)
                             val savedPos = buf.position()
                             buf.position(valueStart)
                             buf.get(bytes)
                             buf.position(savedPos)
-                            rawDumps[propCode] = bytes.joinToString(" ") { "%02X".format(it) }
+                            val hex = bytes.joinToString(" ") { "%02X".format(it) }
+                            val truncated = if (valueLen > dumpLen) " ..." else ""
+                            rawDumps[propCode] = "sz=$recordSize len=$valueLen [$hex$truncated]"
                         }
                     }
                 }
                 CanonEosConstants.EC_EOS_AVAIL_LIST_CHANGED -> {
                     if (recordEnd - buf.position() >= 12) {
                         val propCode = buf.int
-                        buf.int // dataType
+                        val dataType = buf.int
                         val count = buf.int
+                        val valueStart = buf.position()
+                        val valueLen = (recordEnd - valueStart).coerceAtLeast(0)
+                        if (propCode in debugProps) {
+                            val dumpLen = minOf(valueLen, 64)
+                            val bytes = ByteArray(dumpLen)
+                            val savedPos = buf.position()
+                            buf.position(valueStart)
+                            buf.get(bytes)
+                            buf.position(savedPos)
+                            val hex = bytes.joinToString(" ") { "%02X".format(it) }
+                            val truncated = if (valueLen > dumpLen) " ..." else ""
+                            rawAvailDumps[propCode] =
+                                "sz=$recordSize type=0x${dataType.toString(16)} cnt=$count len=$valueLen [$hex$truncated]"
+                        }
                         if (count == 0) {
                             availMap[propCode] = emptyList()
-                        } else if (count in 1..256 && recordEnd - buf.position() >= count * 4) {
+                        } else if (count in 1..256 && valueLen >= count * 4) {
                             val list = List(count) { buf.int }
                             availMap[propCode] = list
                         }
@@ -357,6 +376,7 @@ object PtpProtocol {
             addedObjects = added,
             afSuccess = afResult,
             rawPropDumps = rawDumps,
+            rawAvailDumps = rawAvailDumps,
         )
     }
 

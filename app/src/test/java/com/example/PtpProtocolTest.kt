@@ -322,5 +322,40 @@ class PtpProtocolTest {
         )
         assertEquals(false, movieAf.any { it.code == 0x00 })
     }
-}
 
+    @Test
+    fun parseEosEvents_capturesRawDumpsForMovieParam4() {
+        // Record 1: EC_EOS_AVAIL_LIST_CHANGED for 0xD1CD with 6 uint32 entries matching real EOS RP PAL payload
+        val words = intArrayOf(0x24, 0x0, 0x5, 0x9C4, 0xC, 0x0)
+        val availRecSize = 20 + words.size * 4
+        // Record 2: EC_EOS_PROP_VALUE_CHANGED for 0xD1CD with 12 bytes of value payload
+        val propRecSize = 12 + 12
+
+        val buf = ByteBuffer.allocate(availRecSize + propRecSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(availRecSize)
+        buf.putInt(CanonEosConstants.EC_EOS_AVAIL_LIST_CHANGED)
+        buf.putInt(CanonEosConstants.DPC_EOS_MOVIE_PARAM4)
+        buf.putInt(0x04) // dataType
+        buf.putInt(words.size)
+        words.forEach { buf.putInt(it) }
+
+        buf.putInt(propRecSize)
+        buf.putInt(CanonEosConstants.EC_EOS_PROP_VALUE_CHANGED)
+        buf.putInt(CanonEosConstants.DPC_EOS_MOVIE_PARAM4)
+        buf.putInt(0x24)
+        buf.putInt(0x05)
+        buf.putInt(0x9C4)
+
+        val batch = PtpProtocol.parseEosEvents(buf.array())
+        val availDump = batch.rawAvailDumps[CanonEosConstants.DPC_EOS_MOVIE_PARAM4]
+        assertNotNull(availDump)
+        assertTrue(availDump!!.contains("sz=$availRecSize"))
+        assertTrue(availDump.contains("cnt=6"))
+        assertTrue(availDump.contains("C4 09 00 00")) // 0x000009C4 little-endian = 2500 (25.00 fps)
+
+        val propDump = batch.rawPropDumps[CanonEosConstants.DPC_EOS_MOVIE_PARAM4]
+        assertNotNull(propDump)
+        assertTrue(propDump!!.contains("len=12"))
+        assertTrue(propDump.contains("24 00 00 00"))
+    }
+}

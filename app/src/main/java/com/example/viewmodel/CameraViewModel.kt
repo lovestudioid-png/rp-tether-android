@@ -98,8 +98,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var lastCameraRecordState: Int = -1
     @Volatile
     private var lastDialWheelMode: EosRpDialMode? = null
-    @Volatile
-    private var lastMovieParamDump: String? = null
+    private val lastRawPropDumpByCode = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    private val lastRawAvailDumpByCode = java.util.concurrent.ConcurrentHashMap<Int, String>()
     @Volatile
     private var pendingHdmiStart: Boolean = false
 
@@ -981,10 +981,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         batch.rawPropDumps.forEach { (prop, hex) ->
-            val key = "${prop.toString(16)}:$hex"
-            if (key != lastMovieParamDump) {
-                lastMovieParamDump = key
-                appendLog("EOS movie prop 0x${prop.toString(16).uppercase()} raw=[$hex]")
+            val prev = lastRawPropDumpByCode.put(prop, hex)
+            if (prev != hex) {
+                appendLog("EOS prop 0x${prop.toString(16).uppercase()} raw=$hex")
+            }
+        }
+        batch.rawAvailDumps.forEach { (prop, hex) ->
+            val prev = lastRawAvailDumpByCode.put(prop, hex)
+            if (prev != hex) {
+                appendLog("EOS availRaw 0x${prop.toString(16).uppercase()} $hex")
             }
         }
         return p
@@ -1387,9 +1392,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             if (rCd.ok) {
                                 res = rCd
                             } else {
+                                val rawProps = listOf(
+                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM,
+                                    CanonEosConstants.DPC_EOS_MOV_SIZE,
+                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM2,
+                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM3,
+                                    CanonEosConstants.DPC_EOS_MOVIE_PARAM4,
+                                ).mapNotNull { p ->
+                                    val propDump = lastRawPropDumpByCode[p]
+                                    val availDump = lastRawAvailDumpByCode[p]
+                                    if (propDump != null || availDump != null) {
+                                        "0x${p.toString(16).uppercase()}(val=${propDump ?: "-"},av=${availDump ?: "-"})"
+                                    } else {
+                                        null
+                                    }
+                                }.joinToString(" | ")
                                 appendLog(
                                     "Video Res write failed (code=0x${code.toString(16).uppercase()}): " +
-                                        "0xD1BE=${res.label}, 0xD1BB=${rBb.label}, 0xD1CD=${rCd.label}, avail=[$availHex]"
+                                        "0xD1BE=${res.label}, 0xD1BB=${rBb.label}, 0xD1CD=${rCd.label}, avail=[$availHex]" +
+                                        if (rawProps.isNotEmpty()) ", cached=[$rawProps]" else ""
                                 )
                             }
                         }
@@ -1508,6 +1529,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         controller.releaseFocusAndUnlock(releaseHalfPress = false)
                     } else {
                         val mode = _uiState.value.params.shootingModeLabel
+                        if (propCode == CanonEosConstants.DPC_EOS_IMAGE_FORMAT) {
+                            val propDump = lastRawPropDumpByCode[propCode] ?: "-"
+                            val availDump = lastRawAvailDumpByCode[propCode] ?: "-"
+                            appendLog("ImageQuality write failed (code=0x${value.toString(16).uppercase()}): ${res.label}, val=$propDump, av=$availDump")
+                        }
                         if (res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
                             controller.releaseFocusAndUnlock(releaseHalfPress = false)
                         }
@@ -1544,15 +1570,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     val flip = preferences.value.flipMode
                     val camNx = if (flip.scaleX < 0f) 1f - nx else nx
                     val camNy = if (flip.scaleY < 0f) 1f - ny else ny
-                    val posOk = controller.setLiveViewAfPosition(camNx, camNy)
+                    val isRec = _uiState.value.isRecordingVideo
+                    val posOk = controller.setLiveViewAfPosition(camNx, camNy, isRecording = isRec)
                     val isManualFocus = _uiState.value.params.afModeCode == 0x03
-                    val afOk = if (isManualFocus) {
+                    val afOk = if (isManualFocus || isRec) {
+                        // During active movie recording on EOS RP, Movie Servo AF runs continuously;
+                        // sending DoAF (0x9154) or RELEASE_HALF_PRESS locks camera controls as BUSY.
+                        if (isRec && !isManualFocus) {
+                            appendLog("TouchAF while REC: point moved without DoAF/HalfPress")
+                        }
                         posOk
                     } else {
                         delay(100L)
                         controller.doAutoFocus()
                     }
-                    if (afOk && !isManualFocus) {
+                    if (afOk && !isManualFocus && !isRec) {
                         // Brief settle so focus lock registers before cancelling active Touch-AF lock
                         delay(160L)
                     }
@@ -1563,9 +1595,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 } catch (ce: CancellationException) {
                     throw ce
                 } finally {
-                    // CRITICAL: Always cancel stuck Touch-AF/half-press lock and unlock camera body dials/buttons!
+                    // CRITICAL: During recording only release UI_LOCK (no AF_CANCEL / RELEASE_OFF).
+                    // Outside recording, cancel stuck Touch-AF/half-press lock and unlock body controls.
                     withContext(NonCancellable) {
-                        controller.releaseFocusAndUnlock(releaseHalfPress = true)
+                        if (isRec || _uiState.value.isRecordingVideo) {
+                            controller.unlockOnly()
+                        } else {
+                            controller.releaseFocusAndUnlock(releaseHalfPress = true)
+                        }
                     }
                     isAfBusy.set(false)
                 }
@@ -2766,7 +2803,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             message = message,
         )
         _uiState.update { state ->
-            state.copy(protocolLogs = (listOf(entry) + state.protocolLogs).take(120))
+            state.copy(protocolLogs = (listOf(entry) + state.protocolLogs).take(200))
         }
     }
 }

@@ -19,7 +19,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Refresh
@@ -41,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -799,6 +805,7 @@ fun LinkScreen(
             }
 
             // Live PTP Protocol Log
+            val context = LocalContext.current
             TactileDeckCard {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -806,12 +813,38 @@ fun LinkScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("PTP Protocol Log", style = MaterialTheme.typography.titleSmall, color = OpticalWhite)
-                        IconButton(
-                            onClick = onClearLogs,
-                            modifier = Modifier.testTag("btn_clear_logs"),
-                        ) {
-                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear Log", tint = EtchedSilver)
+                        Text(
+                            text = "PTP Protocol Log (${uiState.protocolLogs.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = OpticalWhite,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    val text = if (uiState.protocolLogs.isEmpty()) {
+                                        "Log empty"
+                                    } else {
+                                        buildString {
+                                            appendLine("RP Tether v2.2.2 PTP Log (${uiState.protocolLogs.size} lines)")
+                                            uiState.protocolLogs.asReversed().forEach { entry ->
+                                                appendLine("[${entry.timestamp}] ${entry.message}")
+                                            }
+                                        }.trimEnd()
+                                    }
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("RP Tether PTP Log", text))
+                                    Toast.makeText(context, "Copied ${uiState.protocolLogs.size} log lines", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.testTag("btn_copy_logs"),
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Log", tint = ExposureAmber)
+                            }
+                            IconButton(
+                                onClick = onClearLogs,
+                                modifier = Modifier.testTag("btn_clear_logs"),
+                            ) {
+                                Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear Log", tint = EtchedSilver)
+                            }
                         }
                     }
                     Surface(
@@ -827,7 +860,7 @@ fun LinkScreen(
                             if (uiState.protocolLogs.isEmpty()) {
                                 Text("Log empty", style = MaterialTheme.typography.labelMedium, color = EtchedSilver)
                             } else {
-                                uiState.protocolLogs.take(25).forEach { entry ->
+                                uiState.protocolLogs.take(80).forEach { entry ->
                                     Text(
                                         text = "[${entry.timestamp}] ${entry.message}",
                                         fontFamily = JetBrainsMonoFontFamily,
