@@ -965,7 +965,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val prefs = preferences.value
                 val wantProxy = prefs.proxyEnabled
                 val wantUiProxy = wantProxy && prefs.proxyIncludeUi
-                val wantGyro = prefs.gyroLogEnabled && gyroLogger.isSensorAvailable
+                val wantGyro = prefs.gyroLogEnabled && gyroLogger.hasGyroSensor
                 if (wantUiProxy) {
                     _uiState.update { it.copy(uiRecordPromptTick = it.uiRecordPromptTick + 1) }
                     if (wantGyro && !gyroLogger.isLogging) startGyroLoggingInternal("CAM_REC")
