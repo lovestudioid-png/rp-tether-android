@@ -28,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -125,17 +126,27 @@ fun VerticalFocusAssistRail(
                 }
             }
 
-            // MF / Servo-AF Lock toggle
+            // MF / Servo-AF Lock toggle (clearly distinguishes latched MF Lock vs unlocked AF)
+            val bodyInMf = uiState.params.isManualFocus
+            val lockColor = when {
+                bodyInMf || uiState.manualFocusLock -> ExposureAmber
+                else -> FocusGreen
+            }
+            val lockLabel = when {
+                bodyInMf -> "MF"
+                uiState.manualFocusLock -> "LOCK"
+                else -> "AF ON"
+            }
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(34.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable(enabled = !uiState.params.isManualFocus) { onToggleManualFocusLock() }
+                    .clickable(enabled = !bodyInMf) { onToggleManualFocusLock() }
                     .testTag("btn_mf_lock_toggle"),
                 shape = RoundedCornerShape(6.dp),
-                color = ExposureAmber.copy(alpha = 0.2f),
-                border = BorderStroke(1.dp, ExposureAmber),
+                color = if (mfLocked) ExposureAmber.copy(alpha = 0.22f) else MatteObsidian,
+                border = BorderStroke(1.dp, if (mfLocked) ExposureAmber else HairlineBorder),
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -144,15 +155,16 @@ fun VerticalFocusAssistRail(
                     Icon(
                         imageVector = if (mfLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
                         contentDescription = "MF Lock",
-                        tint = ExposureAmber,
+                        tint = lockColor,
                         modifier = Modifier.size(11.dp),
                     )
                     Text(
-                        text = if (mfLocked) "LOCK" else "AF0",
+                        text = lockLabel,
                         fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 8.sp,
-                        color = ExposureAmber,
+                        fontSize = 7.5.sp,
+                        color = lockColor,
+                        maxLines = 1,
                     )
                 }
             }
@@ -185,6 +197,24 @@ fun VerticalFocusAssistRail(
                 activeColor = ExposureAmber,
                 testTag = "btn_mf_wheel_zoom",
                 onClick = onCycleZoom,
+            )
+
+            // Live relative step readout (or calibrated position / span)
+            val stepText = if (range.hasCalibratedSpan) {
+                val rel = (range.positionSteps - range.nearLimitSteps!!).coerceAtLeast(0)
+                val span = range.farLimitSteps!! - range.nearLimitSteps!!
+                "$rel/$span"
+            } else {
+                val sign = if (range.positionSteps > 0) "+" else ""
+                "$sign${range.positionSteps}"
+            }
+            Text(
+                text = stepText,
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 8.sp,
+                color = if (range.hasCalibratedSpan) FocusGreen else EtchedSilver.copy(alpha = 0.8f),
+                maxLines = 1,
             )
 
             Spacer(modifier = Modifier.weight(1f))
@@ -287,6 +317,14 @@ fun VerticalFocusWheelRail(
     LaunchedEffect(range.positionSteps) {
         if (!isDragging) {
             wheelVisualPx = -range.positionSteps * 10f
+        }
+    }
+
+    // Ensure hold-to-focus never keeps running if the rail closes or loses composition
+    DisposableEffect(Unit) {
+        onDispose {
+            currentOnHoldStop()
+            currentOnRelease()
         }
     }
 

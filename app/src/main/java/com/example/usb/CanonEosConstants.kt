@@ -558,6 +558,8 @@ object CanonEosConstants {
         DPC_EOS_METERING_MODE -> "Metering"
         DPC_EOS_AF_MODE -> "AF Mode"
         DPC_EOS_EVF_AF_MODE -> "LV AF Method"
+        DPC_EOS_MOVIE_SERVO_AF -> "Movie Servo AF"
+        DPC_EOS_CONTINUOUS_AF -> "Continuous AF"
         DPC_EOS_EVF_DOF_PREVIEW -> "DoF Preview"
         else -> "Setting"
     }

@@ -196,6 +196,8 @@ fun MonitorScreen(
     onSetMetering: (Int) -> Unit,
     onSetAfMode: (Int) -> Unit,
     onSetEvfAfMode: (Int) -> Unit,
+    onSetMovieServoAf: (Boolean) -> Unit = {},
+    onSetContinuousAf: (Boolean) -> Unit = {},
     onDriveLens: (Int) -> Unit,
     onFocusWheelDelta: (Int) -> Unit = {},
     onFocusWheelRelease: () -> Unit = {},
@@ -337,6 +339,8 @@ fun MonitorScreen(
             onSetMetering = onSetMetering,
             onSetAfMode = onSetAfMode,
             onSetEvfAfMode = onSetEvfAfMode,
+            onSetMovieServoAf = onSetMovieServoAf,
+            onSetContinuousAf = onSetContinuousAf,
             onDriveLens = onDriveLens,
             onFocusWheelDelta = onFocusWheelDelta,
             onFocusWheelRelease = onFocusWheelRelease,
@@ -914,6 +918,12 @@ fun MonitorScreen(
                                         onCycleZoom = onCycleZoom,
                                         onResyncSettings = onResyncSettings,
                                         onUnlockCameraControls = onUnlockCameraControls,
+                                        onSetMovieServoAf = onSetMovieServoAf,
+                                        onSetContinuousAf = onSetContinuousAf,
+                                        onOpenFocusWheel = { onSelectDial(ActiveDial.FOCUS) },
+                                        onSetFocusNearLimit = onSetFocusNearLimit,
+                                        onSetFocusFarLimit = onSetFocusFarLimit,
+                                        onClearFocusLimits = onClearFocusLimits,
                                     )
                                 }
                             }

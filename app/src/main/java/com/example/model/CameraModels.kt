@@ -151,6 +151,8 @@ data class CameraParameters(
     val meteringModeCode: Int = 0x03,  // Evaluative
     val afModeCode: Int = 0x00,        // One-Shot
     val evfAfModeCode: Int = 0x00,     // Face+Track
+    val movieServoAfOn: Boolean? = null, // Canon 0xD179 (Movie mode writable AF toggle)
+    val continuousAfOn: Boolean? = null, // Canon 0xD1C9 (Photo LV Continuous AF)
     val shootingModeCode: Int = 0x03,  // M
     val dialMode: EosRpDialMode = EosRpDialMode.M,
     val dialDirectionCw: Boolean = true,

@@ -862,11 +862,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 CanonEosConstants.DPC_EOS_EVF_AF_MODE -> p.copy(evfAfModeCode = u.value)
                 CanonEosConstants.DPC_EOS_MOVIE_SERVO_AF -> {
                     lastServoAfValue = u.value
-                    p
+                    p.copy(movieServoAfOn = u.value != 0)
                 }
                 CanonEosConstants.DPC_EOS_CONTINUOUS_AF -> {
                     lastContinuousAfValue = u.value
-                    p
+                    p.copy(continuousAfOn = u.value != 0)
                 }
                 CanonEosConstants.DPC_EOS_AE_MODE_DIAL -> {
                     val dialFromCore = EosRpDialTracker.standardCoreMode(u.value)
@@ -1541,6 +1541,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setDriveMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_DRIVE_MODE, code) { it.copy(driveModeCode = code) }
     fun setMeteringMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_METERING_MODE, code) { it.copy(meteringModeCode = code) }
     fun setAfMode(code: Int) {
+        if (_uiState.value.params.isVideoMode) {
+            // On Canon EOS RP / R bodies, 0xD108 returns Camera Busy (0x2019) in Movie mode.
+            // Use writable 0xD179 (Movie Servo AF) + MF Lock cleanly instead.
+            if (code == 0x03) {
+                setMovieServoAf(false)
+                if (!_uiState.value.manualFocusLock) {
+                    toggleManualFocusLock()
+                }
+            } else {
+                if (_uiState.value.manualFocusLock) {
+                    _uiState.update { it.copy(manualFocusLock = false) }
+                }
+                setMovieServoAf(true)
+            }
+            return
+        }
         val prevDisabled = _uiState.value.isAfDisabled
         if (code == 0x03) {
             afJob?.cancel()
@@ -1551,6 +1567,103 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         writeProperty(CanonEosConstants.DPC_EOS_AF_MODE, code) { it.copy(afModeCode = code) }
     }
+
+    fun setMovieServoAf(enabled: Boolean) {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        val target = if (enabled) 1 else 0
+        if (!_uiState.value.isConnected) {
+            lastServoAfValue = target
+            _uiState.update { it.copy(params = it.params.copy(movieServoAfOn = enabled)) }
+            return
+        }
+        pausedServoAfForMf = false
+        viewModelScope.launch {
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    delay(20L)
+                    var res = controller.setPropertyDetailed(
+                        CanonEosConstants.DPC_EOS_MOVIE_SERVO_AF,
+                        target,
+                        reUnlockAfter = true,
+                        allowBusyRecovery = true,
+                    )
+                    if (!res.ok && res.responseCode == CanonEosConstants.RC_DEVICE_BUSY) {
+                        controller.recoverFromBusy()
+                        res = controller.setPropertyDetailed(
+                            CanonEosConstants.DPC_EOS_MOVIE_SERVO_AF,
+                            target,
+                            reUnlockAfter = true,
+                            allowBusyRecovery = true,
+                        )
+                    }
+                    if (res.ok) {
+                        lastServoAfValue = target
+                        _uiState.update {
+                            it.copy(
+                                params = it.params.copy(movieServoAfOn = enabled),
+                                manualFocusLock = if (enabled) false else it.manualFocusLock,
+                            )
+                        }
+                        appendLog("Movie Servo AF -> ${if (enabled) "ON" else "OFF"} (0xD179=$target)")
+                        showBanner(if (enabled) "Movie Servo AF ON" else "Movie Servo AF OFF (MF ready)")
+                    } else {
+                        val mode = _uiState.value.params.shootingModeLabel
+                        showBanner(CanonEosConstants.describeWriteError(CanonEosConstants.DPC_EOS_MOVIE_SERVO_AF, res.responseCode, mode))
+                    }
+                    controller.drainEventQueue(maxPages = 2)
+                    controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                } finally {
+                    isPropertyBusy.set(false)
+                }
+            }
+        }
+    }
+
+    fun setContinuousAf(enabled: Boolean) {
+        if (_uiState.value.settingsLocked) {
+            showBanner("Settings locked — tap Lock icon to unlock")
+            return
+        }
+        val target = if (enabled) 1 else 0
+        if (!_uiState.value.isConnected) {
+            lastContinuousAfValue = target
+            _uiState.update { it.copy(params = it.params.copy(continuousAfOn = enabled)) }
+            return
+        }
+        pausedContinuousAfForMf = false
+        viewModelScope.launch {
+            propertyWriteMutex.withLock {
+                isPropertyBusy.set(true)
+                try {
+                    delay(20L)
+                    val res = controller.setPropertyDetailed(
+                        CanonEosConstants.DPC_EOS_CONTINUOUS_AF,
+                        target,
+                        reUnlockAfter = true,
+                        allowBusyRecovery = true,
+                    )
+                    if (res.ok) {
+                        lastContinuousAfValue = target
+                        _uiState.update { it.copy(params = it.params.copy(continuousAfOn = enabled)) }
+                        appendLog("Continuous AF -> ${if (enabled) "ON" else "OFF"} (0xD1C9=$target)")
+                        showBanner(if (enabled) "Continuous AF ON" else "Continuous AF OFF")
+                    } else {
+                        val mode = _uiState.value.params.shootingModeLabel
+                        showBanner(CanonEosConstants.describeWriteError(CanonEosConstants.DPC_EOS_CONTINUOUS_AF, res.responseCode, mode))
+                    }
+                    controller.drainEventQueue(maxPages = 2)
+                    controller.drainPendingEvents().forEach { applyEventBatch(it, allowModeRefresh = false) }
+                } finally {
+                    isPropertyBusy.set(false)
+                }
+            }
+        }
+    }
+
     fun setEvfAfMode(code: Int) = writeProperty(CanonEosConstants.DPC_EOS_EVF_AF_MODE, code) { it.copy(evfAfModeCode = code) }
 
     fun resyncAllSettings() {
@@ -1859,6 +1972,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             )
                             if (r.ok) {
                                 pausedServoAfForMf = true
+                                lastServoAfValue = 0
+                                _uiState.update { it.copy(params = it.params.copy(movieServoAfOn = false)) }
                                 appendLog("MF: Movie Servo AF paused (0xD179=0)")
                             }
                         }
@@ -1871,6 +1986,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             )
                             if (r.ok) {
                                 pausedContinuousAfForMf = true
+                                lastContinuousAfValue = 0
+                                _uiState.update { it.copy(params = it.params.copy(continuousAfOn = false)) }
                                 appendLog("MF: Continuous AF paused (0xD1C9=0)")
                             }
                         }
@@ -1899,7 +2016,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 reUnlockAfter = true,
                                 allowBusyRecovery = false,
                             )
-                            if (r.ok) appendLog("AF: Movie Servo AF restored (0xD179=1)")
+                            if (r.ok) {
+                                lastServoAfValue = 1
+                                _uiState.update { it.copy(params = it.params.copy(movieServoAfOn = true)) }
+                                appendLog("AF: Movie Servo AF restored (0xD179=1)")
+                            }
                         }
                         if (restoreCont) {
                             val r = controller.setPropertyDetailed(
@@ -1908,7 +2029,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 reUnlockAfter = true,
                                 allowBusyRecovery = false,
                             )
-                            if (r.ok) appendLog("AF: Continuous AF restored (0xD1C9=1)")
+                            if (r.ok) {
+                                lastContinuousAfValue = 1
+                                _uiState.update { it.copy(params = it.params.copy(continuousAfOn = true)) }
+                                appendLog("AF: Continuous AF restored (0xD1C9=1)")
+                            }
                         }
                     }
                 }

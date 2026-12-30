@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-debug-apk:
     runs-on: ubuntu-latest
@@ -47,9 +50,24 @@ jobs:
       - name: Run unit tests & build Debug APK
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
-      - name: Upload APK artifact
+      - name: Prepare & publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)"
+          TAG="v${VER}"
+          APK_OUT="RP-Tether-v${VER}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_OUT"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "RP Tether Android $TAG" --notes "Automated Android v2 debug build" --prerelease || sleep 5
+          fi
+          gh release upload "$TAG" "$APK_OUT" --clobber
+
+      - name: Upload APK artifact (best-effort)
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: rp-tether-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
           if-no-files-found: error

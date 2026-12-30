@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.rptether.v2"
     minSdk = 24
     targetSdk = 37
-    versionCode = 12
-    versionName = "2.2.7"
+    versionCode = 13
+    versionName = "2.2.10"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

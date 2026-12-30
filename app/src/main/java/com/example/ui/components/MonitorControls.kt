@@ -272,6 +272,12 @@ fun FloatingParameterDialTray(
     onCycleZoom: () -> Unit = {},
     onResyncSettings: () -> Unit,
     onUnlockCameraControls: () -> Unit,
+    onSetMovieServoAf: (Boolean) -> Unit = {},
+    onSetContinuousAf: (Boolean) -> Unit = {},
+    onOpenFocusWheel: () -> Unit = {},
+    onSetFocusNearLimit: () -> Unit = {},
+    onSetFocusFarLimit: () -> Unit = {},
+    onClearFocusLimits: () -> Unit = {},
 ) {
     val caps = EosRpCapabilities.forParamsAndCaps(uiState.params, uiState.runtimeCapabilities)
     val rCaps = uiState.runtimeCapabilities
@@ -718,24 +724,43 @@ fun FloatingParameterDialTray(
                     }
 
                     QuickSettingsTab.FOCUS -> {
+                        val range = uiState.focusRange
+                        val servoOn = uiState.params.movieServoAfOn != false && !uiState.manualFocusLock && !uiState.params.isManualFocus
+                        val contAfOn = uiState.params.continuousAfOn == true && !uiState.manualFocusLock && !uiState.params.isManualFocus
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Box(modifier = Modifier.weight(1f)) {
-                                MinimalDialRow(
-                                    title = if (isVideo) "MOVIE SERVO / AF" else "AF MODE",
-                                    options = EosRpCapabilities.filterAfModesForMode(
-                                        mode = caps.dialMode,
-                                        options = mergeOptions(CanonEosConstants.AF_MODE_OPTIONS, uiState.params.availableAfModes) {
-                                            CanonEosConstants.formatAfMode(it)
-                                        },
-                                    ),
-                                    selectedCode = uiState.params.afModeCode,
-                                    lockedReason = caps.afMode.lockReason,
-                                    onSelect = onSetAfMode,
-                                    padded = false,
-                                )
+                                if (isVideo) {
+                                    // On Canon EOS RP / R bodies, 0xD108 returns Camera Busy in Movie mode;
+                                    // Movie Servo AF (0xD179) is the real writable video AF/MF control.
+                                    MinimalDialRow(
+                                        title = "MOVIE SERVO AF (0xD179)",
+                                        options = listOf(
+                                            CanonEosConstants.EnumOption(1, "Servo ON"),
+                                            CanonEosConstants.EnumOption(0, "OFF (MF)"),
+                                        ),
+                                        selectedCode = if (servoOn) 1 else 0,
+                                        lockedReason = null,
+                                        onSelect = { code -> onSetMovieServoAf(code == 1) },
+                                        padded = false,
+                                    )
+                                } else {
+                                    MinimalDialRow(
+                                        title = "AF MODE (0xD108)",
+                                        options = EosRpCapabilities.filterAfModesForMode(
+                                            mode = caps.dialMode,
+                                            options = mergeOptions(CanonEosConstants.AF_MODE_OPTIONS, uiState.params.availableAfModes) {
+                                                CanonEosConstants.formatAfMode(it)
+                                            },
+                                        ),
+                                        selectedCode = uiState.params.afModeCode,
+                                        lockedReason = caps.afMode.lockReason,
+                                        onSelect = onSetAfMode,
+                                        padded = false,
+                                    )
+                                }
                             }
                             Box(modifier = Modifier.weight(1f)) {
                                 MinimalDialRow(
@@ -750,6 +775,104 @@ fun FloatingParameterDialTray(
                                 )
                             }
                         }
+
+                        // Row 2: Quick Focus Assist & MF Tools
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FocusMenuPill(
+                                label = "Open MF Wheel",
+                                active = uiState.activeDial == ActiveDial.FOCUS,
+                                activeColor = ExposureAmber,
+                                testTag = "btn_focus_menu_open_wheel",
+                                onClick = onOpenFocusWheel,
+                            )
+                            FocusMenuPill(
+                                label = if (uiState.manualFocusLock) "MF LOCKED" else if (uiState.params.isManualFocus) "Body in MF" else "MF Lock",
+                                active = uiState.manualFocusLock || uiState.params.isManualFocus,
+                                activeColor = ExposureAmber,
+                                enabled = !uiState.params.isManualFocus,
+                                testTag = "btn_focus_menu_mf_lock",
+                                onClick = onToggleManualFocusLock,
+                            )
+                            if (!isVideo) {
+                                FocusMenuPill(
+                                    label = if (contAfOn) "Cont AF: ON" else "Cont AF: OFF",
+                                    active = contAfOn,
+                                    activeColor = OpticalCyan,
+                                    testTag = "btn_focus_menu_cont_af",
+                                    onClick = { onSetContinuousAf(!contAfOn) },
+                                )
+                            }
+                            FocusMenuPill(
+                                label = if (focusPeakingActive) "Peaking ON" else "Peaking",
+                                active = focusPeakingActive,
+                                activeColor = FocusGreen,
+                                testTag = "btn_focus_menu_peaking",
+                                onClick = onTogglePeaking,
+                            )
+                            FocusMenuPill(
+                                label = "Zoom ${uiState.liveViewZoom}x",
+                                active = uiState.liveViewZoom > 1,
+                                activeColor = ExposureAmber,
+                                testTag = "btn_focus_menu_zoom",
+                                onClick = onCycleZoom,
+                            )
+                        }
+
+                        // Row 3: Focus Limits readout + 1-tap calibration
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val posText = if (range.hasCalibratedSpan) {
+                                val rel = (range.positionSteps - range.nearLimitSteps!!).coerceAtLeast(0)
+                                val span = range.farLimitSteps!! - range.nearLimitSteps!!
+                                "LIMITS: $rel / $span steps"
+                            } else {
+                                val nearTag = if (range.hasNearLimit) "N=${range.nearLimitSteps ?: "STOP"}" else "N=--"
+                                val farTag = if (range.hasFarLimit) "∞=${range.farLimitSteps ?: "STOP"}" else "∞=--"
+                                "POS ${range.positionSteps} • $nearTag • $farTag"
+                            }
+                            Text(
+                                text = posText,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 10.sp,
+                                color = if (range.hasCalibratedSpan) FocusGreen else EtchedSilver,
+                                modifier = Modifier.padding(end = 4.dp),
+                            )
+                            FocusMenuPill(
+                                label = if (range.hasNearLimit) "N OK" else "SET N",
+                                active = range.hasNearLimit,
+                                activeColor = FocusGreen,
+                                testTag = "btn_focus_menu_set_near",
+                                onClick = onSetFocusNearLimit,
+                            )
+                            FocusMenuPill(
+                                label = if (range.hasFarLimit) "∞ OK" else "SET ∞",
+                                active = range.hasFarLimit,
+                                activeColor = FocusGreen,
+                                testTag = "btn_focus_menu_set_far",
+                                onClick = onSetFocusFarLimit,
+                            )
+                            if (range.hasAnyLimit) {
+                                FocusMenuPill(
+                                    label = "CLR",
+                                    active = false,
+                                    activeColor = TallyCrimson,
+                                    testTag = "btn_focus_menu_clear_limits",
+                                    onClick = onClearFocusLimits,
+                                )
+                            }
+                        }
+
                         if (caps.dofPreview.enabled) {
                             DrawerActionButton(
                                 label = if (uiState.params.dofPreviewOn) "Depth of Field Preview ON" else "Depth of Field Preview",
@@ -1049,3 +1172,38 @@ private fun MinimalDialRow(
         }
     }
 }
+
+@Composable
+private fun FocusMenuPill(
+    label: String,
+    active: Boolean,
+    activeColor: Color,
+    testTag: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .testTag(testTag)
+            .minimumInteractiveComponentSize()
+            .height(32.dp)
+            .alpha(if (enabled) 1f else 0.65f)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(6.dp),
+        color = if (active) activeColor.copy(alpha = 0.2f) else MatteObsidian,
+        border = BorderStroke(1.dp, if (active) activeColor else HairlineBorder),
+    ) {
+        Box(modifier = Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 10.5.sp,
+                color = if (active) activeColor else OpticalWhite,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
